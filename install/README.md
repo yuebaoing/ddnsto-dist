@@ -1,0 +1,200 @@
+# 一键安装
+
+所有脚本只依赖系统自带工具（`curl/wget`、`sha256sum`、`systemd` 或 Docker），可重复执行：已安装时为升级/改配置，不传令牌会沿用本机已有配置。
+
+> 下载源可通过 `--base`（Linux）或 `-Base`（Windows）切换。默认 `https://github.com/yuebaoing/ddnsto-dist/releases/latest/download`；
+> 若从 GitHub Release 下载，加 `--github <owner>/<repo>`。**私有仓库的 Release/raw 不能匿名访问**，
+> 脚本在设置 `GITHUB_TOKEN` 时会带鉴权头；给 NAS/新机器免登录安装时，建议用自有域名或内网源。
+
+## 0. 统一入口（推荐：一个链接，自选服务端 / 客户端）
+
+Linux / NAS：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/install.sh | sudo bash
+```
+
+进入菜单后输入 `1` 安装服务端、`2` 安装客户端；主域名、对外 API、设备令牌等仍按提示填写，分发链接不绑定任何实例地址。也可跳过菜单（适合自动化）：
+
+```bash
+# 服务端（等价 server-install.sh）
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/install.sh | sudo bash -s -- \
+  server --domain example.com
+
+# 客户端（等价 agent-install.sh）
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/install.sh | sudo bash -s -- \
+  agent --server https://你的域名 --token '<设备令牌>' --name 深圳NAS
+```
+
+Windows（管理员 PowerShell）：
+
+```powershell
+irm https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/install.ps1 | iex
+```
+
+Windows 统一入口原生安装客户端；选择「服务端」时会给出 Linux / WSL2 / Docker 部署命令（网关不提供 Windows 原生二进制）。
+
+统一入口只负责选择角色、下载并校验对应的 `server-install.sh` / `agent-install.sh`（Windows 为 `agent-install.ps1`），其余参数原样透传。下面各节是直接调用分组件脚本的高级用法。
+
+---
+
+## 1. 内网 Agent（被访问网络里常开的一台机器即可）
+
+控制台先新增设备，复制该设备令牌，然后在目标机执行。
+
+> **分发源与接入地址是两回事**：上面的 `https://github.com/yuebaoing/ddnsto-dist/releases/latest/download` 只是脚本/二进制的下载源（可用 `--base` 换成自己的源）；
+> `--server` 才是你自己的网关 API，安装时填写，脚本不内置任何业务域名。可填 `https://你的域名`、
+> `http://IP:端口` 或 `ws(s)://主机`，会自动规范化为 `ws/wss`。不带 `--server/--token` 直接运行时，
+> 脚本会从终端依次询问；非交互环境缺参则直接报错并给出示例，不会挂起。
+
+### Linux（二进制 + systemd，通用）
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.sh | sudo bash -s -- \
+  --server https://你的域名 \
+  --token '<设备令牌>' \
+  --name 深圳NAS
+```
+
+- 自动识别 `amd64 / arm64`，安装到 `/usr/local/bin/ddnsto-agent`；
+- 配置 `/etc/ddnsto/agent.env`（权限 600），注册 `ddnsto-agent.service` 开机自启；
+- 群晖/绿联若更习惯容器，用 Docker 模式：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.sh | sudo bash -s -- \
+  --method docker \
+  --server https://你的域名 \
+  --token '<设备令牌>' \
+  --name 深圳NAS
+# 镜像可用 --image 覆盖（默认 jingxiang2.gd.ddnsto.com/ddnsto-agent:latest）
+```
+
+升级：重跑同一命令（可省略 `--token`）。卸载：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.sh | sudo bash -s -- --uninstall
+# 同时删除 /etc/ddnsto 配置：再加 --purge
+```
+
+### Windows（管理员 PowerShell）
+
+```powershell
+# 方式一：先下载再执行（可传参）
+Invoke-WebRequest https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.ps1 -OutFile agent-install.ps1
+.\agent-install.ps1 -Server https://你的域名 -Token '<设备令牌>' -Name 办公PC
+
+# 方式二：环境变量 + 远程执行
+$env:DDNSTO_SERVER = 'https://你的域名'
+$env:DDNSTO_TOKEN  = '<设备令牌>'
+irm https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.ps1 | iex
+```
+
+不传 `-Server/-Token` 时会在控制台交互询问（自动化场景可用 `DDNSTO_NONINTERACTIVE=1` 关闭询问并改为缺参报错）。
+
+安装到 `C:\Program Files\ddnsto\`，令牌写入 `C:\ProgramData\ddnsto\agent.env.ps1`（仅 SYSTEM/管理员可读），
+注册开机计划任务 `DDNSTO-Agent`。卸载：`.\agent-install.ps1 -Uninstall [-Purge]`。
+
+## 2. 公网网关服务端（一台 Linux VPS）
+
+域名 `example.com` 与泛域名 `*.example.com` 的 A 记录先指向服务器：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --domain example.com \
+  --external-url https://example.com
+```
+
+首次安装若未传 `--domain/--external-url` 且在终端运行，会依次询问主域名、对外 API 地址与**外网接入方式**；
+`--external-url`（别名 `--api`）留空时默认 `https://主域名`（纯 IP 时为 `http://IP:8080`），内网直连可填 `http://IP:8080`。
+服务健康检查通过后，脚本会用初始管理员登录并把主域名/对外地址写入控制台「系统设置」，
+之后控制台生成的 Windows / Linux / Docker Compose 接入命令与 `.env`、`.yaml` 文件均跟随该地址。
+
+### 外网接入方式 `--ingress`
+
+全新机器“装完域名打不开”通常不是网关问题（网关本机 `/api/health` 为 200），而是 80/443 接入层或前置
+负载均衡回源未配置。安装器提供四种模式：
+
+| 模式 | 适用场景 | 安装器动作 |
+|---|---|---|
+| `nginx`（首装默认） | 域名直连本机，或前置 LB/CDN 回源本机 80 | 安装 nginx，渲染 `/etc/nginx/conf.d/ddnsto.conf` 全量反代到网关，放行 firewalld、处理 SELinux；有证书则同时监听 443 |
+| `lb` | 火山 ALB/SLB、Cloudflare、宝塔等前置代理，直接回源网关端口 | 不装 nginx，输出回源端口/健康检查/Host/WebSocket/安全组清单 |
+| `acme` | 域名 A 记录直连本机、无前置代理，用内置 Let's Encrypt | 网关监听 80/443 自动签发（仅主域/www/已映射子域，**不含泛域名**） |
+| `none`（升级默认） | 已有 nginx/面板/自行处理 | 仅运行网关，打印手动要点 |
+
+前置负载均衡/CDN（边缘 HTTPS、HTTP 回源）示例——对外仍是 `https://域名`，源站按 LB 清单回源：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --domain example.com --external-url https://example.com --ingress lb
+```
+
+本机 nginx 反代示例（已有证书可一并指定；泛域名证书请用 DNS-01 放到 `/etc/nginx/certs/example.com/`）：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --domain example.com --external-url https://example.com --ingress nginx \
+  --tls-cert /path/fullchain.pem --tls-key /path/key.pem
+```
+
+> 升级重跑时 `--ingress` 默认为 `none`，不会抢占或改动既有 nginx；需要用安装器收敛反代时显式加 `--ingress nginx`。
+> nginx 配置为**全量反代**（控制台也由网关输出），并保留前置 LB 的 `X-Forwarded-Proto`；源站 80 不做强制
+> HTTPS 跳转，避免“边缘 HTTPS + HTTP 回源”形成重定向循环。
+
+- 二进制模式（默认）：网关 `/opt/ddnsto/gateway`、控制台 `/opt/ddnsto/console`、
+  配置 `/opt/ddnsto/.env`（600）、systemd 服务 `ddnsto-gateway`；
+- 首次安装若不指定 `--password`，会随机生成管理员密码并在结尾显示一次；密码经 bcrypt 存入 `data/auth.json`；
+- 升级直接重跑，旧二进制/控制台自动备份到 `/opt/ddnsto/backup-时间戳/`，`data/` 与 `.env` 保留；
+- Docker 模式：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --method docker --domain example.com \
+  --image 192.168.10.17:15000/ddnsto-gateway:latest
+```
+
+安装后脚本会做本机 `/api/health` 检查；`nginx` 模式额外校验经 80 端口、带域名 Host 的健康检查，
+`lb/acme/none` 模式分别给出回源、证书或手动反代/安全组要点。
+
+## 3. 产物与校验
+
+发布目录（下载源根路径）建议结构：
+
+```
+/install/
+├── install.sh                # 统一入口（Linux）：菜单选服务端/客户端
+├── install.ps1               # 统一入口（Windows）：客户端 + 服务端部署指引
+├── agent-install.sh
+├── agent-install.ps1
+├── server-install.sh
+├── ddnsto-agent-linux-amd64
+├── ddnsto-agent-linux-arm64
+├── ddnsto-agent-windows-amd64.exe
+├── ddnsto-agent-windows-arm64.exe
+├── ddnsto-gateway-linux-amd64
+├── console-index.html
+├── nginx-ddnsto.conf.example
+└── binaries/<version>/...      # 带版本归档
+```
+
+每个二进制可附带同名 `.sha256`，脚本下载后自动校验。
+
+## 4. 常用参数
+
+| 脚本 | 参数 | 说明 |
+|---|---|---|
+| agent | `--server` / `-s` | 网关 API/WS 地址；无默认值，缺失且可交互时询问 |
+| agent | `--token` / `-t` | 设备令牌，首次必填（升级可沿用本机配置） |
+| agent | `--name` / `-n` | 设备名，默认主机名 |
+| agent | `--method` / `-m` | `auto` / `binary` / `docker` |
+| agent | `--image` | Docker 镜像，默认 `jingxiang2.gd.ddnsto.com/ddnsto-agent:latest` |
+| server | `--domain` / `-d` | 主域名，首次必填（可交互补填） |
+| server | `--external-url` / `--api` | 对外 API / Agent 接入基址，默认 `https://主域名` |
+| server | `--listen` / `-l` | 监听地址，默认 `0.0.0.0:8080`；仅本机 nginx 反代且 LB 不直连端口时可用 `127.0.0.1:8080` |
+| server | `--ingress` | 外网接入：`nginx`（首装默认）/ `lb` / `acme` / `none`（升级默认）；`--acme` 为其快捷方式 |
+| server | `--tls-cert` / `--tls-key` | `nginx` 模式的 PEM 证书与私钥（也可放到 `/etc/nginx/certs/<域名>/`） |
+| server | `--acme-email` | `acme` 模式的 Let's Encrypt 邮箱 |
+| server | `--password` / `-p` | 初始管理员密码（不传随机生成，仅首次） |
+| server | `--method` / `-m` | `binary` / `docker` |
+
+也可用环境变量：`DDNSTO_SERVER`、`DDNSTO_TOKEN`、`DDNSTO_NAME`、`DDNSTO_AGENT_IMAGE`、
+`DDNSTO_DOWNLOAD_BASE`、`MAIN_DOMAIN`、`EXTERNAL_URL`、`GITHUB_TOKEN` 等。

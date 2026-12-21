@@ -2,7 +2,7 @@
 # =============================================================================
 # DDNSTO 网关服务端一键安装（Linux x86_64，二进制 + systemd；可选 Docker）
 #
-# 全新 VPS 最简用法（域名泛解析 *.example.com 已指向本机）：
+# 全新 VPS 最简用法（域名泛解析 *.example.com 已指向本机，或域名接入前置 LB/CDN）：
 #   curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
 #       --domain example.com
 #
@@ -10,13 +10,19 @@
 #   - 安装网关到 /opt/ddnsto，控制台到 /opt/ddnsto/console
 #   - 首次安装随机生成管理员密码并在结尾只显示一次（bcrypt 落库，非明文存储）
 #   - 写入 600 权限的 /opt/ddnsto/.env，注册 systemd 开机自启并做健康检查
-#   - 不自动改 nginx/防火墙；结尾给出反代、端口、证书操作要点
+#   - 按 --ingress 配置外网入口：
+#       nginx（默认首装）: 自动安装 nginx 并反代到网关，监听 80；提供证书则同时监听 443
+#       lb              : 前置负载均衡/CDN（火山 ALB、Cloudflare、宝塔等），只输出回源清单
+#       acme            : 网关内置 Let's Encrypt 自动 HTTPS（域名直连、无前置代理）
+#       none            : 不改动接入层，仅运行网关端口
 #
 # Docker 模式（镜像需可从目标机拉取；默认内网仓库，公网请用 --image 覆盖）：
 #   curl ... | sudo bash -s -- --method docker --domain example.com \
 #       --image 192.168.10.17:15000/ddnsto-gateway:latest
 #
 # 升级：重复执行即可，自动备份旧二进制/控制台，data 与 .env 保留。
+#       升级时默认不改动既有接入层（--ingress auto => none）；需要收敛 nginx 请显式
+#       加 --ingress nginx（或 lb/acme）。
 # =============================================================================
 set -euo pipefail
 
@@ -33,12 +39,18 @@ ACME_EMAIL="${ACME_EMAIL:-}"
 GITHUB_REPO="${DDNSTO_GITHUB_REPO:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 
+# 外网接入模式：auto | nginx | lb | acme | none
+INGRESS="${DDNSTO_INGRESS:-auto}"
+TLS_CERT="${TLS_CERT:-}"           # nginx 已有证书 fullchain 路径（可选）
+TLS_KEY="${TLS_KEY:-}"             # nginx 已有证书私钥路径（可选）
+
 OPT_DIR="/opt/ddnsto"
 DATA_DIR="${OPT_DIR}/data"
 CONSOLE_DIR="${OPT_DIR}/console"
 ENV_FILE="${OPT_DIR}/.env"
 UNIT_FILE="/etc/systemd/system/ddnsto-gateway.service"
 DOCKER_COMPOSE="${OPT_DIR}/docker-compose.yaml"
+NGINX_CONF="/etc/nginx/conf.d/ddnsto.conf"
 
 c_blue='\033[1;34m'; c_green='\033[1;32m'; c_yellow='\033[1;33m'; c_red='\033[1;31m'; c_off='\033[0m'
 log()  { printf "${c_blue}[gateway]${c_off} %s\n" "$*"; }
@@ -55,12 +67,16 @@ usage() {
       --api <url>           同 --external-url
   -u, --user <管理员>       控制台初始管理员，默认 admin
   -p, --password <密码>     初始管理员密码；不传则随机生成（仅首次生效）
-  -l, --listen <地址>       监听地址，默认 0.0.0.0:8080；本机 nginx 反代可用 127.0.0.1:8080
+  -l, --listen <地址>       网关监听地址，默认 0.0.0.0:8080；仅本机 nginx 反代时可用 127.0.0.1:8080
   -m, --method <mode>       binary(默认) | docker
       --image <ref>         Docker 模式镜像
       --base <url>          二进制/控制台下载根地址
       --version <ver>       版本，默认 latest
-      --acme-email <mail>   内置 ACME 邮箱（一般保持空，用 nginx 终止 TLS）
+      --ingress <mode>      外网接入：nginx(默认首装) | lb(前置负载均衡/CDN) | acme(内置HTTPS) | none
+      --acme                等价 --ingress acme
+      --acme-email <mail>   内置 ACME 邮箱（--ingress acme 时建议提供）
+      --tls-cert <path>     nginx HTTPS 证书 fullchain.pem（可选，需与 --tls-key 同时提供）
+      --tls-key <path>      nginx HTTPS 证书私钥 key.pem
   -h, --help                显示帮助
 EOF
 }
@@ -76,7 +92,11 @@ while [ $# -gt 0 ]; do
     --image) GATEWAY_IMAGE="$2"; shift 2 ;;
     --base) DOWNLOAD_BASE="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --ingress) INGRESS="$2"; shift 2 ;;
+    --acme) INGRESS="acme"; shift ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
+    --tls-cert) TLS_CERT="$2"; shift 2 ;;
+    --tls-key) TLS_KEY="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --domain=*) DOMAIN="${1#*=}"; shift ;;
     --external-url=*|--api=*) EXTERNAL_URL="${1#*=}"; shift ;;
@@ -86,6 +106,10 @@ while [ $# -gt 0 ]; do
     --image=*) GATEWAY_IMAGE="${1#*=}"; shift ;;
     --base=*) DOWNLOAD_BASE="${1#*=}"; shift ;;
     --version=*) VERSION="${1#*=}"; shift ;;
+    --ingress=*) INGRESS="${1#*=}"; shift ;;
+    --acme-email=*) ACME_EMAIL="${1#*=}"; shift ;;
+    --tls-cert=*) TLS_CERT="${1#*=}"; shift ;;
+    --tls-key=*) TLS_KEY="${1#*=}"; shift ;;
     *) die "未知参数: $1（用 -h 查看帮助）" ;;
   esac
 done
@@ -96,7 +120,9 @@ done
 CLI_EXTERNAL_URL="$EXTERNAL_URL"
 
 # 已存在配置时沿用域名/监听/管理员，避免升级时被默认值覆盖
+UPGRADE=0
 if [ -f "$ENV_FILE" ]; then
+  UPGRADE=1
   # shellcheck disable=SC1090
   . "$ENV_FILE"
   DOMAIN="${DOMAIN:-${MAIN_DOMAIN:-}}"
@@ -115,25 +141,76 @@ normalize_http_base() {
   esac
 }
 
+# 仅做字符级校验，防止把域名写进 nginx server_name 时注入额外指令；允许 IP 字面量。
+valid_host_label() {
+  local d="$1"
+  [ -n "$d" ] || return 1
+  case "$d" in
+    *[!A-Za-z0-9._-]*) return 1 ;;
+    .*|*..*|*.) return 1 ;;
+  esac
+  return 0
+}
+
+choose_ingress() {
+  # 首装且未显式指定接入模式时调用。
+  if [ "$INGRESS" != "auto" ]; then return 0; fi
+
+  # 升级重跑默认不改动既有接入层，避免在生产机突然安装/抢占 80/443。
+  if [ "$UPGRADE" = "1" ]; then
+    INGRESS="none"
+    return 0
+  fi
+
+  if [ ! -r /dev/tty ]; then
+    # 非交互首装：默认本机 nginx 反代（对“域名直连”和“前置 LB 回源 80”都兼容）。
+    INGRESS="nginx"
+    return 0
+  fi
+
+  local sel
+  cat > /dev/tty <<'MENU'
+
+请选择外网接入方式：
+  1) 本机 nginx 反向代理（推荐；自动配置 80，提供证书则同时配置 443）
+  2) 前置负载均衡 / CDN（火山 ALB、Cloudflare、宝塔等；网关端口供其回源）
+  3) 网关内置自动 HTTPS（域名直接解析本机、无前置代理；Let's Encrypt）
+  4) 暂不配置，我自己处理（仅运行网关端口）
+MENU
+  printf "输入序号 [1]: " > /dev/tty
+  read -r sel < /dev/tty || true
+  case "${sel:-1}" in
+    1|nginx) INGRESS="nginx" ;;
+    2|lb|alb|slb|cdn|proxy) INGRESS="lb" ;;
+    3|acme|tls|https) INGRESS="acme" ;;
+    4|none|manual) INGRESS="none" ;;
+    *) INGRESS="nginx" ;;
+  esac
+}
+
 # 仅首次安装（尚无 .env）时交互询问域名与对外 API；升级/重跑不阻塞。
 prompt_first_install() {
-  [ -f "$ENV_FILE" ] && return 0
+  [ "$UPGRADE" = "1" ] && return 0
 
   if [ -z "$DOMAIN" ]; then
     if [ ! -r /dev/tty ]; then
-      die "首次安装必须提供 --domain <主域名>（泛解析需先指向本机）；或在可交互终端运行按提示填写。"
+      die "首次安装必须提供 --domain <主域名>（泛解析需先指向本机，或在前置 LB 配置域名）；或在可交互终端运行按提示填写。"
     fi
     while [ -z "$DOMAIN" ]; do
-      printf "主域名（如 example.com，且 *.example.com 已解析到本机）: " > /dev/tty
+      printf "主域名（如 example.com；纯内网可填服务器 IP）: " > /dev/tty
       read -r DOMAIN < /dev/tty || true
     done
   fi
 
   if [ -z "$EXTERNAL_URL" ]; then
     local def input=""
-    def="https://${DOMAIN}"
+    if valid_host_label "$DOMAIN" && ! [[ "$DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      def="https://${DOMAIN}"
+    else
+      def="http://${DOMAIN}:8080"
+    fi
     if [ -r /dev/tty ]; then
-      printf "对外 API / Agent 接入地址（回车用 %s；内网直连可填 http://IP:端口）: " "$def" > /dev/tty
+      printf "对外 API / Agent 接入地址（回车用 %s；前置 CDN/LB 或内网直连可改成对应地址）: " "$def" > /dev/tty
       read -r input < /dev/tty || true
     fi
     EXTERNAL_URL="${input:-$def}"
@@ -142,8 +219,19 @@ prompt_first_install() {
 }
 
 prompt_first_install
+choose_ingress
 
-[ -n "$DOMAIN" ] || die "首次安装必须提供 --domain <主域名>（泛解析需先指向本机）。"
+case "$INGRESS" in
+  nginx|lb|acme|none) ;;
+  *) die "无效 --ingress: $INGRESS（可选 nginx|lb|acme|none）" ;;
+esac
+
+# 内置 ACME 仅在 acme 模式开启；nginx 终止 TLS 或前置 LB 终止时网关自身保持 HTTP。
+WANT_ACME_TLS=false
+[ "$INGRESS" = "acme" ] && WANT_ACME_TLS=true
+
+[ -n "$DOMAIN" ] || die "首次安装必须提供 --domain <主域名>（或服务器 IP）。"
+valid_host_label "$DOMAIN" || die "域名/IP 含非法字符: $DOMAIN"
 
 gen_password() {
   if command -v openssl >/dev/null 2>&1; then
@@ -204,7 +292,7 @@ CONSOLE_PASSWORD=${PASSWORD}
 SESSION_TTL_HOURS=168
 TCP_PORT_MIN=20000
 TCP_PORT_MAX=20050
-ACME_TLS=false
+ACME_TLS=${WANT_ACME_TLS}
 ACME_EMAIL=${ACME_EMAIL}
 # 仅安装器记录的对外地址；网关本身不读取此变量，首装后会通过 /api/settings 写入系统设置
 EXTERNAL_URL=${EXTERNAL_URL}
@@ -261,7 +349,7 @@ install_binary() {
   rm -f "$gw_tmp" "$ui_tmp"
   ok "网关与控制台已就位"
 
-  # 可选：下载 nginx 反代模板供参考（失败不影响安装）
+  # 可选：下载 nginx 反代模板供参考（失败不影响安装；nginx 模式由脚本直接渲染生效配置）
   if [ ! -f "${OPT_DIR}/nginx-ddnsto.conf.example" ]; then
     curl -fsSL "${DOWNLOAD_BASE}/nginx-ddnsto.conf.example" \
       -o "${OPT_DIR}/nginx-ddnsto.conf.example" 2>/dev/null || true
@@ -323,7 +411,7 @@ CONSOLE_PASSWORD=${PASSWORD}
 SESSION_TTL_HOURS=168
 TCP_PORT_MIN=20000
 TCP_PORT_MAX=20050
-ACME_TLS=false
+ACME_TLS=${WANT_ACME_TLS}
 ACME_EMAIL=${ACME_EMAIL}
 # 仅安装器记录的对外地址；网关本身不读取此变量，首装后会通过 /api/settings 写入系统设置
 EXTERNAL_URL=${EXTERNAL_URL}
@@ -397,8 +485,8 @@ provision_settings() {
     return 0
   fi
 
-  payload="$(printf '{"main_domain":"%s","external_url":"%s","acme_email":"%s","acme_tls":false}' \
-    "$(json_escape "$DOMAIN")" "$(json_escape "$EXTERNAL_URL")" "$(json_escape "$ACME_EMAIL")")"
+  payload="$(printf '{"main_domain":"%s","external_url":"%s","acme_email":"%s","acme_tls":%s}' \
+    "$(json_escape "$DOMAIN")" "$(json_escape "$EXTERNAL_URL")" "$(json_escape "$ACME_EMAIL")" "$WANT_ACME_TLS")"
   if curl -fsS --max-time 8 -X PUT "${base}/api/settings" \
       -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
       -d "$payload" >/dev/null 2>&1; then
@@ -406,6 +494,249 @@ provision_settings() {
   else
     warn "对外 API 自动写入失败，请在控制台「系统设置」手动确认：${EXTERNAL_URL}"
   fi
+}
+
+# ---------------------------------------------------------------------------
+# 接入层：本机 nginx 全量反代（控制台/API/WS/隧道均由网关按 Host 分流，
+# 因此不再分离 /var/www 静态目录，避免文件缺失导致 404）。
+# ---------------------------------------------------------------------------
+nginx_server_names() {
+  local d="$DOMAIN"
+  if [[ "$d" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    printf '%s' "$d"
+  else
+    printf '%s www.%s *.%s' "$d" "$d" "$d"
+  fi
+}
+
+ensure_nginx_cert() {
+  # 命令行显式证书优先；否则使用约定目录 /etc/nginx/certs/<domain>/。
+  if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] && [ -f "$TLS_CERT" ] && [ -f "$TLS_KEY" ]; then
+    return 0
+  fi
+  local d dir
+  d="$DOMAIN"
+  dir="/etc/nginx/certs/${d}"
+  if [ -f "${dir}/fullchain.pem" ] && [ -f "${dir}/key.pem" ]; then
+    TLS_CERT="${dir}/fullchain.pem"
+    TLS_KEY="${dir}/key.pem"
+    return 0
+  fi
+  TLS_CERT=""; TLS_KEY=""
+  return 1
+}
+
+render_nginx_conf() {
+  local port names
+  port="$(port_of_listen)"
+  names="$(nginx_server_names)"
+  ensure_nginx_cert || true
+
+  # 所有 nginx 变量（$host 等）都放在引号 heredoc 中避免被 shell 展开；
+  # 仅替换 __PORT__/__NAMES__/__CERT__/__KEY__ 占位符。
+  {
+    cat <<'NGINX_HEADER'
+# 由 ddnsto server-install.sh 自动生成，可按需修改后 nginx -t && systemctl reload nginx。
+# 链路: 客户端/前置LB -> 本机 nginx(:80/:443) -> 网关 127.0.0.1:__PORT__
+# 网关已统一托管控制台静态页、/api、/ws 与泛域隧道，这里全量透传，不单独 root 静态目录。
+
+map $http_upgrade $ddnsto_upgrade_conn {
+    default upgrade;
+    ''      close;
+}
+
+# 前置 LB/CDN 可能已写入 X-Forwarded-Proto；存在则保留（边缘 HTTPS、回源 HTTP 时尤其重要），
+# 否则回退为本层协议，避免回源 80 时网关误判为 http。
+map $http_x_forwarded_proto $ddnsto_xfp {
+    default $http_x_forwarded_proto;
+    ''      $scheme;
+}
+
+upstream ddnsto_gateway {
+    server 127.0.0.1:__PORT__;
+    keepalive 32;
+}
+NGINX_HEADER
+
+    cat <<'NGINX_HTTP'
+
+server {
+    listen 80;
+    server_name __NAMES__;
+
+    client_max_body_size 100m;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $ddnsto_xfp;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        $ddnsto_upgrade_conn;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+
+    location / {
+        proxy_pass http://ddnsto_gateway;
+    }
+}
+NGINX_HTTP
+
+    if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; then
+      cat <<'NGINX_HTTPS'
+
+server {
+    listen 443 ssl http2;
+    server_name __NAMES__;
+
+    ssl_certificate     __CERT__;
+    ssl_certificate_key __KEY__;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:DDNSTOSSL:10m;
+
+    client_max_body_size 100m;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $ddnsto_xfp;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        $ddnsto_upgrade_conn;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+
+    location / {
+        proxy_pass http://ddnsto_gateway;
+    }
+}
+NGINX_HTTPS
+    fi
+  } | sed \
+      -e "s@__PORT__@${port}@g" \
+      -e "s@__NAMES__@${names}@g" \
+      -e "s@__CERT__@${TLS_CERT}@g" \
+      -e "s@__KEY__@${TLS_KEY}@g" \
+    > "$NGINX_CONF"
+}
+
+configure_nginx() {
+  local port
+  port="$(port_of_listen)"
+
+  if ! command -v nginx >/dev/null 2>&1; then
+    log "未检测到 nginx，尝试通过系统包管理器安装..."
+    if command -v dnf >/dev/null 2>&1; then
+      dnf install -y nginx || { warn "nginx 安装失败（dnf）。可手动安装后重跑：--ingress nginx"; return 1; }
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y nginx || { warn "nginx 安装失败（yum）。可手动安装后重跑：--ingress nginx"; return 1; }
+    elif command -v apt-get >/dev/null 2>&1; then
+      apt-get update -y && apt-get install -y nginx || { warn "nginx 安装失败（apt）。可手动安装后重跑：--ingress nginx"; return 1; }
+    else
+      warn "未找到 dnf/yum/apt-get，请手动安装 nginx 后参考 ${OPT_DIR}/nginx-ddnsto.conf.example。"
+      return 1
+    fi
+  fi
+
+  if ss -ltn 2>/dev/null | grep -qE ":80\b" && ! ss -ltnp 2>/dev/null | grep -q 'nginx'; then
+    warn "80 端口已被非 nginx 进程占用，未写入/重启 nginx 以免冲突。请释放 80 后重跑 --ingress nginx。"
+    ss -ltnp 2>/dev/null | grep -E ':80\b' || true
+    return 1
+  fi
+
+  mkdir -p /etc/nginx/conf.d
+  if [ -f "$NGINX_CONF" ]; then
+    cp -a "$NGINX_CONF" "${NGINX_CONF}.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+  fi
+  render_nginx_conf
+
+  # RHEL 系 SELinux 默认禁止 nginx 回源本机端口，需打开开关，否则会 502。
+  if command -v getenforce >/dev/null 2>&1 && command -v setsebool >/dev/null 2>&1; then
+    if getenforce 2>/dev/null | grep -qi enforcing; then
+      setsebool -P httpd_can_network_connect 1 2>/dev/null || warn "setsebool httpd_can_network_connect 未成功，若 nginx 502 请手动执行：setsebool -P httpd_can_network_connect 1"
+    fi
+  fi
+
+  if ! nginx -t 2>&1; then
+    warn "nginx -t 校验失败，未重载。请检查 ${NGINX_CONF} 与证书路径后手动 nginx -t && systemctl restart nginx。"
+    return 1
+  fi
+
+  systemctl enable nginx >/dev/null 2>&1 || true
+  systemctl restart nginx || systemctl reload nginx || true
+  sleep 1
+
+  if curl -fsS --max-time 8 -H "Host: ${DOMAIN}" "http://127.0.0.1/api/health" >/dev/null 2>&1; then
+    ok "本机 nginx 已反代 80 -> 127.0.0.1:${port}，并通过 Host=${DOMAIN} 健康检查。"
+  else
+    warn "nginx 已配置，但本机经 80 的健康检查未通过；排查：nginx -t、systemctl status nginx、tail -n 50 /var/log/nginx/error.log"
+    return 1
+  fi
+
+  if systemctl is-active --quiet firewalld; then
+    firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
+    if ensure_nginx_cert; then firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true; fi
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    ok "firewalld 已放行 http(s)。云安全组仍需在云控制台放行 80/443。"
+  fi
+
+  if ! ensure_nginx_cert; then
+    warn "当前仅配置 HTTP(80)。需要 HTTPS 时：把证书放到 /etc/nginx/certs/${DOMAIN}/fullchain.pem 与 key.pem 后重跑 --ingress nginx，或用 --tls-cert/--tls-key 指定。"
+  fi
+  return 0
+}
+
+print_lb_guide() {
+  local port
+  port="$(port_of_listen)"
+  cat <<EOF
+
+----------------------------------------------------------------
+前置负载均衡 / CDN（ALB/SLB/Cloudflare/宝塔等）回源清单：
+  - 源站地址：本机内网/公网 IP，回源协议 HTTP，回源端口 ${port}
+    （若本机已用 --ingress nginx 起了 80，也可回源 80）
+  - 健康检查：GET /api/health，期望 200
+  - 回源 Host：${DOMAIN}（或与控制台「系统设置」主域名一致）
+  - 透传头：X-Forwarded-Proto=https、X-Forwarded-For；开启 WebSocket 支持，
+    读超时建议 >=3600s（Agent 长连接/隧道）
+  - 边缘证书在 LB/CDN 配置；控制台对外地址保持 ${EXTERNAL_URL}
+  - 云安全组仅对 LB 回源网段放行 ${port}（或 80），无需对全网开放 ${port}
+  - 若 LB 回源 80 而本机未装 nginx，可重跑：--ingress nginx
+----------------------------------------------------------------
+EOF
+}
+
+print_acme_guide() {
+  cat <<EOF
+
+----------------------------------------------------------------
+内置自动 HTTPS（Let's Encrypt）：
+  - 网关将监听 80/443（与 nginx 互斥，请勿同时启用）；需确保域名 A 记录直连本机、
+    云安全组放行 80/443，且 443 未被其他进程占用。
+  - 通配符 *.${DOMAIN} 无法用 HTTP-01 签发；泛域证书请改用 nginx + DNS-01。
+  - 证书状态可在控制台「系统设置」查看；若启动失败会显示具体端口/签发错误。
+----------------------------------------------------------------
+EOF
+}
+
+print_manual_guide() {
+  local port
+  port="$(port_of_listen)"
+  cat <<EOF
+
+----------------------------------------------------------------
+后续公网入口（当前 --ingress none，未改动系统反代/防火墙）：
+  1) DNS：${DOMAIN} 与 *.${DOMAIN} 解析到本机，或在前置 LB/CDN 配置回源；
+  2) 云安全组/防火墙放行 80/443，以及 TCP 映射端口段 ${TCP_PORT_MIN:-20000}-${TCP_PORT_MAX:-20050} 和自定义端口；
+  3) 本机 nginx 反代可重跑：
+       curl -fsSL ${DOWNLOAD_BASE}/server-install.sh | sudo bash -s -- \\
+         --domain ${DOMAIN} --external-url ${EXTERNAL_URL} --ingress nginx
+     参考模板：${OPT_DIR}/nginx-ddnsto.conf.example
+  4) 泛域名证书需 DNS-01（HTTP-01 不能签发通配符），或使用前置 LB 证书。
+----------------------------------------------------------------
+EOF
 }
 
 FIRST_INSTALL=0
@@ -417,9 +748,18 @@ esac
 
 provision_settings
 
+# 接入层收敛（nginx 为本机幂等配置；lb/acme/none 输出对应指引）。
+INGRESS_RC=0
+case "$INGRESS" in
+  nginx) configure_nginx || INGRESS_RC=$? ;;
+  lb)    print_lb_guide ;;
+  acme)  print_acme_guide ;;
+  none)  print_manual_guide ;;
+esac
+
 echo
 echo "================================================================"
-ok "DDNSTO 网关安装完成，主域名: ${DOMAIN}，监听: ${LISTEN}"
+ok "DDNSTO 网关安装完成，主域名: ${DOMAIN}，监听: ${LISTEN}，接入模式: ${INGRESS}"
 if [ "$FIRST_INSTALL" = "1" ] && [ -f "${DATA_DIR}/auth.json" ]; then
   warn "检测到 auth.json 已生成，初始密码以 auth.json 为准；.env 中的密码仅首次引导使用。"
 fi
@@ -429,17 +769,15 @@ if [ "$FIRST_INSTALL" = "1" ] && [ ! -f "${DATA_DIR}/auth.json" ]; then
     echo "  初始密码: ${PASSWORD}   （仅显示这一次，也记录在 ${ENV_FILE}，登录后请立即修改）"
   fi
 fi
-echo "----------------------------------------------------------------"
-echo "后续公网 HTTPS（推荐 nginx 终止 TLS）："
-echo "  1) DNS：${DOMAIN} 与 *.${DOMAIN} 的 A 记录指向本机公网 IP；"
-echo "  2) 安全组/防火墙放行 80/443，以及 TCP 映射端口段 ${TCP_PORT_MIN:-20000}-${TCP_PORT_MAX:-20050} 和自定义端口；"
-if [ -f "${OPT_DIR}/nginx-ddnsto.conf.example" ]; then
-  echo "  3) 参考配置: ${OPT_DIR}/nginx-ddnsto.conf.example（改 server_name/证书路径后 nginx -t && reload）；"
-else
-  echo "  3) 使用仓库 deploy/gateway-docker/nginx-ddnsto.conf.example 配置 nginx 反代到 ${LISTEN}；"
-fi
-echo "  4) 泛域名证书需 DNS-01（HTTP-01 不能签发通配符），或在控制台「系统设置」配置。"
+
 AGENT_WS="$(external_to_ws "${EXTERNAL_URL:-https://${DOMAIN}}")"
-echo "  5) Agent 一键接入（以控制台「设备卡片」生成的命令为准，地址跟随系统设置）："
-echo "     curl -fsSL ${DOWNLOAD_BASE}/agent-install.sh | sudo bash -s -- --server ${AGENT_WS} --token <设备令牌>"
+echo "----------------------------------------------------------------"
+echo "Agent 一键接入（以控制台「设备卡片」生成的命令为准，地址跟随系统设置）："
+echo "  curl -fsSL ${DOWNLOAD_BASE}/agent-install.sh | sudo bash -s -- --server ${AGENT_WS} --token <设备令牌>"
+if [ "$INGRESS" = "nginx" ] && [ "$INGRESS_RC" = "0" ]; then
+  echo "控制台地址: ${EXTERNAL_URL} （DNS/安全组生效后访问；本机已监听 80 反代）"
+elif [ "$INGRESS" = "lb" ]; then
+  echo "请按上方 LB/CDN 回源清单配置后，通过 ${EXTERNAL_URL} 访问。"
+fi
 echo "================================================================"
+exit 0

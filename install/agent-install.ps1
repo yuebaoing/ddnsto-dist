@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   DDNSTO Agent 一键安装（Windows x64 / ARM64），注册为开机启动的计划任务。
 
