@@ -68,6 +68,9 @@ ENV_FILE="${OPT_DIR}/.env"
 UNIT_FILE="/etc/systemd/system/ddnsto-gateway.service"
 DOCKER_COMPOSE="${OPT_DIR}/docker-compose.yaml"
 NGINX_CONF="/etc/nginx/conf.d/ddnsto.conf"
+BIN_DIR="${OPT_DIR}/bin"
+ACCOUNT_BIN="${BIN_DIR}/ddnsto-account"
+RESET_PASSWORD_BIN="${BIN_DIR}/ddnsto-reset-password"
 
 # 对外地址是否由安装器按证书状态自动推导（区别于用户显式输入/命令行指定）。
 URL_AUTO=0
@@ -1587,6 +1590,251 @@ run_cert_reconcile_once() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 账号运维命令：
+#   ddnsto-account         查看控制台地址/用户，并离线核对 .env 引导密码是否仍可登录
+#   ddnsto-reset-password  直接重写 auth.json 哈希并重启（binary/docker 通用）
+# 网关仅在 auth.json 不存在时用 CONSOLE_PASSWORD 引导；用户改密后 .env 不会同步，
+# 因此不能简单 cat .env 就声称那是当前密码。
+# ---------------------------------------------------------------------------
+install_account_tools() {
+  mkdir -p "$BIN_DIR"
+
+  cat > "$ACCOUNT_BIN" <<'DDNSTO_ACCOUNT_EOF'
+#!/usr/bin/env bash
+# 由 ddnsto server-install.sh 生成：查看控制台账号，并判断 .env 引导密码是否仍是当前密码。
+# 只读校验 PBKDF2 哈希，不调用登录接口，因此不会触发登录失败计数/锁定。
+set -uo pipefail
+
+ENV_FILE="/opt/ddnsto/.env"
+AUTH_JSON="/opt/ddnsto/data/auth.json"
+
+if [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
+  echo "请使用 sudo 运行： sudo $0"
+  exit 1
+fi
+[ -f "$ENV_FILE" ] || { echo "未找到 $ENV_FILE，似乎还没有安装服务端。"; exit 1; }
+
+env_val() {
+  awk -F= -v k="$1" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$ENV_FILE" 2>/dev/null
+}
+
+USER_NAME="$(env_val CONSOLE_USER)"; USER_NAME="${USER_NAME:-admin}"
+ENV_PASS="$(env_val CONSOLE_PASSWORD)"
+DOMAIN="$(env_val MAIN_DOMAIN)"
+EXT_URL="$(env_val EXTERNAL_URL)"
+LISTEN_ADDR="$(env_val LISTEN_ADDR)"; LISTEN_ADDR="${LISTEN_ADDR:-0.0.0.0:8080}"
+URL="${EXT_URL:-}"
+if [ -z "$URL" ] && [ -n "$DOMAIN" ]; then URL="https://${DOMAIN}"; fi
+
+echo "DDNSTO 控制台账号"
+echo "  地址   : ${URL:-http://<服务器IP>:${LISTEN_ADDR##*:}}"
+echo "  用户名 : ${USER_NAME}"
+
+if [ ! -f "$AUTH_JSON" ]; then
+  echo "  状态   : 认证数据尚未生成；网关首次启动后使用 .env 中的初始密码。"
+  [ -n "$ENV_PASS" ] && echo "  初始密码: ${ENV_PASS}"
+  echo "  重置   : sudo /opt/ddnsto/bin/ddnsto-reset-password [新密码]"
+  exit 0
+fi
+
+MATCH="$(ENV_PASS="$ENV_PASS" AUTH_JSON="$AUTH_JSON" python3 - <<'PY'
+import base64, hashlib, hmac, json, os
+try:
+    with open(os.environ["AUTH_JSON"], encoding="utf-8") as f:
+        data = json.load(f)
+    encoded = data.get("password_hash", "") or ""
+    password = os.environ.get("ENV_PASS", "") or ""
+    parts = encoded.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256" or not password:
+        print("unknown")
+    else:
+        iters = int(parts[1])
+        salt = base64.b64decode(parts[2])
+        want = base64.b64decode(parts[3])
+        got = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, len(want))
+        print("match" if hmac.compare_digest(got, want) else "changed")
+except Exception:
+    print("error")
+PY
+)"
+
+case "$MATCH" in
+  match)
+    echo "  密码   : ${ENV_PASS}"
+    echo "  说明   : .env 中的初始密码当前仍可登录（尚未在控制台修改）。"
+    ;;
+  changed)
+    echo "  密码   : 已在控制台修改；.env 里的初始密码不再用于登录，且无法从哈希反查。"
+    echo "  忘记密码: sudo /opt/ddnsto/bin/ddnsto-reset-password"
+    ;;
+  *)
+    echo "  密码   : 以实际设置的登录密码为准（无法离线核对）。"
+    echo "  忘记密码: sudo /opt/ddnsto/bin/ddnsto-reset-password [新密码]"
+    ;;
+esac
+DDNSTO_ACCOUNT_EOF
+  chmod 0755 "$ACCOUNT_BIN"
+
+  cat > "$RESET_PASSWORD_BIN" <<'DDNSTO_RESET_EOF'
+#!/usr/bin/env bash
+# 由 ddnsto server-install.sh 生成：重置控制台管理员密码。
+# 按网关相同的 PBKDF2 格式原子重写 data/auth.json（备份原文件并清空旧会话），
+# 再重启网关加载；二进制(systemd) 与 Docker(compose) 部署均适用。
+set -euo pipefail
+
+OPT_DIR="/opt/ddnsto"
+ENV_FILE="${OPT_DIR}/.env"
+DATA_DIR="${OPT_DIR}/data"
+AUTH_JSON="${DATA_DIR}/auth.json"
+COMPOSE_FILE="${OPT_DIR}/docker-compose.yaml"
+
+if [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
+  echo "请使用 sudo 运行： sudo $0 [新密码]"
+  exit 1
+fi
+
+env_val() {
+  awk -F= -v k="$1" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$ENV_FILE" 2>/dev/null
+}
+
+NEW_PASS="${1:-}"
+GENERATED=0
+if [ -z "$NEW_PASS" ] && [ -r /dev/tty ]; then
+  read -r -s -p "请输入新密码（至少 8 位，直接回车随机生成）: " NEW_PASS || true
+  echo
+fi
+if [ -z "$NEW_PASS" ]; then
+  if command -v openssl >/dev/null 2>&1; then
+    NEW_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-22)"
+  else
+    NEW_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-22)"
+  fi
+  GENERATED=1
+fi
+[ "${#NEW_PASS}" -ge 8 ] || { echo "新密码至少 8 位。"; exit 1; }
+
+mkdir -p "$DATA_DIR"
+
+# 用户名优先沿用现有 auth.json，其次 .env，最后 admin。
+USER_NAME="$(AUTH_JSON="$AUTH_JSON" ENV_FILE="$ENV_FILE" python3 - <<'PY'
+import json, os
+user = ""
+try:
+    with open(os.environ["AUTH_JSON"], encoding="utf-8") as f:
+        user = (json.load(f) or {}).get("username", "") or ""
+except Exception:
+    user = ""
+if not user and os.path.exists(os.environ["ENV_FILE"]):
+    with open(os.environ["ENV_FILE"], encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("CONSOLE_USER="):
+                user = line.split("=", 1)[1].strip()
+                break
+print(user or "admin")
+PY
+)"
+
+TS="$(date +%Y%m%d-%H%M%S)"
+if [ -f "$AUTH_JSON" ]; then
+  cp -a "$AUTH_JSON" "${AUTH_JSON}.bak-${TS}"
+  echo "已备份旧认证数据: ${AUTH_JSON}.bak-${TS}"
+fi
+
+# 生成与 server/internal/auth 一致的 PBKDF2 哈希并原子写入；sessions 置空，旧登录全部失效。
+NEW_PASS="$NEW_PASS" USER_NAME="$USER_NAME" AUTH_JSON="$AUTH_JSON" python3 - <<'PY'
+import base64, hashlib, json, os, tempfile
+password = os.environ["NEW_PASS"]
+user = os.environ["USER_NAME"] or "admin"
+path = os.environ["AUTH_JSON"]
+salt = os.urandom(16)
+dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200000, 32)
+encoded = "pbkdf2_sha256$200000$%s$%s" % (
+    base64.b64encode(salt).decode("ascii"),
+    base64.b64encode(dk).decode("ascii"),
+)
+data = {"username": user, "password_hash": encoded, "sessions": {}}
+directory = os.path.dirname(path) or "."
+fd, tmp = tempfile.mkstemp(dir=directory, prefix=".auth.", suffix=".tmp")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+chmod 600 "$AUTH_JSON"
+
+# 同步 .env 引导密码作为记录（真正生效的是 auth.json；二进制首装/容器重建时也保持一致）。
+if [ -f "$ENV_FILE" ]; then
+  NEW_PASS="$NEW_PASS" ENV_FILE="$ENV_FILE" python3 - <<'PY'
+import os
+path = os.environ["ENV_FILE"]
+pw = os.environ["NEW_PASS"]
+with open(path, encoding="utf-8") as f:
+    lines = f.read().splitlines()
+out, found = [], False
+for line in lines:
+    if line.startswith("CONSOLE_PASSWORD="):
+        out.append("CONSOLE_PASSWORD=" + pw)
+        found = True
+    else:
+        out.append(line)
+if not found:
+    out.append("CONSOLE_PASSWORD=" + pw)
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+os.chmod(path, 0o600)
+PY
+fi
+
+echo "重启网关以加载新密码..."
+if systemctl list-unit-files ddnsto-gateway.service 2>/dev/null | grep -q '^ddnsto-gateway\.service'; then
+  systemctl restart ddnsto-gateway
+elif [ -f "$COMPOSE_FILE" ]; then
+  ( cd "$OPT_DIR" && { docker compose restart ddnsto-gateway 2>/dev/null || docker-compose restart ddnsto-gateway; } )
+else
+  echo "未识别 systemd/compose 服务，请手动重启网关进程。"
+fi
+
+LISTEN_ADDR="$(env_val LISTEN_ADDR)"; LISTEN_ADDR="${LISTEN_ADDR:-0.0.0.0:8080}"
+PORT="${LISTEN_ADDR##*:}"
+for _ in $(seq 1 30); do
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${PORT}/api/health" || true)"
+  [ "$code" = "200" ] && break
+  sleep 1
+done
+
+LOGIN="$(NEW_PASS="$NEW_PASS" USER_NAME="$USER_NAME" PORT="$PORT" python3 - <<'PY'
+import json, os, urllib.request
+body = json.dumps({"username": os.environ["USER_NAME"], "password": os.environ["NEW_PASS"]}).encode("utf-8")
+req = urllib.request.Request(
+    "http://127.0.0.1:%s/api/auth/login" % os.environ["PORT"],
+    data=body, headers={"Content-Type": "application/json"}, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        payload = resp.read()
+        print("OK" if resp.status == 200 and b"token" in payload else "BAD")
+except Exception:
+    print("BAD")
+PY
+)"
+
+if [ "$LOGIN" = "OK" ]; then
+  echo "重置成功：用户名 ${USER_NAME}"
+  if [ "$GENERATED" = "1" ]; then
+    echo "新密码: ${NEW_PASS}"
+  else
+    echo "新密码为你传入的值，可直接登录。"
+  fi
+  echo "所有旧登录会话已失效，请使用新密码重新登录。"
+else
+  echo "密码已写入，但本机登录校验未通过；请查看日志： journalctl -u ddnsto-gateway -n 50"
+  exit 1
+fi
+DDNSTO_RESET_EOF
+  chmod 0755 "$RESET_PASSWORD_BIN"
+}
+
 print_lb_guide() {
   local port
   port="$(port_of_listen)"
@@ -1666,6 +1914,9 @@ if [ "$INGRESS" = "nginx" ]; then
   run_cert_reconcile_once || true
 fi
 
+# 账号查询/重置运维命令（binary 与 docker 均安装）。
+install_account_tools || true
+
 # 证书结果确定后，再收敛“自动推导”的对外地址并回写 .env，避免把 https/wss
 # 写到一个 443 尚未就绪的实例。
 if [ "$INGRESS" = "nginx" ] && [ "$URL_AUTO" = "1" ]; then
@@ -1702,14 +1953,11 @@ else
   warn "网关主体已安装，但存在未通过的检查（见下方说明与幂等重跑命令）。主域名: ${DOMAIN}"
 fi
 
-if [ "$FIRST_INSTALL" = "1" ] && [ -f "${DATA_DIR}/auth.json" ]; then
-  warn "检测到 auth.json 已生成，初始密码以 auth.json 为准；.env 中的密码仅首次引导使用。"
-fi
-if [ "$FIRST_INSTALL" = "1" ] && [ ! -f "${DATA_DIR}/auth.json" ]; then
-  echo "  首次登录管理员: ${CONSOLE_USER}"
-  if grep -q '^CONSOLE_PASSWORD=' "$ENV_FILE" 2>/dev/null; then
-    echo "  初始密码: ${PASSWORD}   （仅显示这一次，也记录在 ${ENV_FILE}，登录后请立即修改）"
-  fi
+# 首装结束按 auth.json 实际状态打印账号；统一走 ddnsto-account，避免 .env 旧引导密码误导。
+if [ "$FIRST_INSTALL" = "1" ] && [ -x "$ACCOUNT_BIN" ]; then
+  echo "----------------------------------------------------------------"
+  "$ACCOUNT_BIN" || true
+  echo "  忘记密码: sudo $RESET_PASSWORD_BIN [新密码]"
 fi
 
 AGENT_WS="$(external_to_ws "${EXTERNAL_URL:-https://${DOMAIN}}")"

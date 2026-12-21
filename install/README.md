@@ -238,7 +238,7 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 
 - 二进制模式（默认）：网关 `/opt/ddnsto/gateway`、控制台 `/opt/ddnsto/console`、
   配置 `/opt/ddnsto/.env`（600）、systemd 服务 `ddnsto-gateway`；
-- 首次安装若不指定 `--password`，会随机生成管理员密码并在结尾显示一次；密码经 bcrypt 存入 `data/auth.json`；
+- 首次安装若不指定 `--password`，会随机生成管理员密码并在结尾通过 `ddnsto-account` 显示；密码经 PBKDF2-HMAC-SHA256 加盐哈希存入 `data/auth.json`；
 - 升级直接重跑，旧二进制/控制台自动备份到 `/opt/ddnsto/backup-时间戳/`，`data/` 与 `.env` 保留；
 - Docker 模式：
 
@@ -265,6 +265,30 @@ webroot 目录修正为 `755`；手动修复可执行：
 ```bash
 chmod 755 /var/www /var/www/acme /var/www/acme/.well-known /var/www/acme/.well-known/acme-challenge
 ```
+
+### 管理员账号查看与密码重置
+
+密码只在**首次初始化**时由 `.env` 的 `CONSOLE_PASSWORD` 引导生成，之后以 `data/auth.json` 中的哈希为准；在控制台修改密码后，`.env` 不会同步更新，因此直接 `cat .env` 看到的可能是已失效的旧引导密码。
+
+```bash
+# 查看控制台地址/用户名，并离线核对 .env 初始密码是否仍可登录（不调用登录接口、不触发失败锁定）
+sudo /opt/ddnsto/bin/ddnsto-account
+
+# 重置密码：可交互式输入，也可直接带新密码（至少 8 位）。
+# 会备份旧 auth.json、清空全部登录会话并重启网关；二进制(systemd) 与 Docker 模式均适用。
+sudo /opt/ddnsto/bin/ddnsto-reset-password
+sudo /opt/ddnsto/bin/ddnsto-reset-password '你的新密码'
+```
+
+确认尚未在控制台改密时，也可直接查看首装引导密码：
+
+```bash
+sudo grep -E '^CONSOLE_(USER|PASSWORD)=' /opt/ddnsto/.env
+```
+
+> 全新安装（删除/清空 `/opt/ddnsto` 或重装系统）会重新生成随机密码，并清空 `data/` 下的映射与设备；
+> 覆盖升级、保留 `/opt/ddnsto` 时账号、映射与设备均不变。需要固定首装密码，可在安装命令追加
+> `-p '你的密码'`（仅首次初始化生效）。
 
 ## 3. 产物与校验
 
