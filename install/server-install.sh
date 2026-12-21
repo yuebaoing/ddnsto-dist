@@ -538,6 +538,122 @@ persist_external_url() {
   fi
 }
 
+# 网关对外地址的权威存储是 data/app.json 的 settings.external_url；EXTERNAL_URL
+# 环境变量仅在首装模板里留档，网关运行时并不读取（见 .env 模板注释）。升级时
+# /api/settings 不会重放、控制台密码也可能已被修改，因此证书后补导致 http->https
+# 收敛后，需要在停服状态直接对齐 app.json，再启动，避免控制台/Agent 命令停留在 ws://。
+app_json_path() {
+  local p="${DB_PATH:-}"
+  if [ -z "$p" ] && [ -f "$ENV_FILE" ]; then
+    p="$(awk -F= '/^DB_PATH=/{v=$2} END{print v}' "$ENV_FILE" 2>/dev/null)"
+  fi
+  printf '%s' "${p:-${DATA_DIR:-/opt/ddnsto/data}/app.json}"
+}
+
+read_app_external_url() {
+  local f="$1"
+  [ -f "$f" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.settings.external_url // empty' "$f" 2>/dev/null || true
+  else
+    sed -n 's/.*"external_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" 2>/dev/null | tail -1
+  fi
+}
+
+app_json_valid() {
+  local f="$1"
+  if command -v jq >/dev/null 2>&1; then
+    jq -e . "$f" >/dev/null 2>&1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -m json.tool "$f" >/dev/null 2>&1
+  else
+    return 0  # 无校验器时不阻断：下面的 sed 只替换已有字符串值，不改动结构
+  fi
+}
+
+gateway_stop_service() {
+  if [ "${METHOD:-binary}" = "docker" ] && command -v docker >/dev/null 2>&1; then
+    docker stop ddnsto-gateway >/dev/null 2>&1 || true
+  else
+    systemctl stop ddnsto-gateway >/dev/null 2>&1 || true
+  fi
+}
+
+gateway_start_service() {
+  if [ "${METHOD:-binary}" = "docker" ] && command -v docker >/dev/null 2>&1; then
+    docker start ddnsto-gateway >/dev/null 2>&1 || true
+  else
+    systemctl start ddnsto-gateway >/dev/null 2>&1 \
+      || systemctl restart ddnsto-gateway >/dev/null 2>&1 || true
+  fi
+}
+
+# 仅替换 settings 中已存在的 external_url 字符串值（该 key 在文件中唯一）。
+write_app_external_url() {
+  local f="$1" url="$2" esc
+  [ -f "$f" ] || return 1
+  grep -q '"external_url"' "$f" || return 2
+  esc="$(printf '%s' "$url" | sed -e 's/[\\&|]/\\&/g')"
+  sed -i -E "s|(\"external_url\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")|\1${esc}\2|" "$f"
+}
+
+reconcile_app_external_url() {
+  [ -n "${EXTERNAL_URL:-}" ] || return 0
+  # 仅在“安装器自动管理地址”或“本次命令行显式指定”时覆盖持久化设置；
+  # 其余升级（用户可能在控制台手动维护）只提示，不改写。
+  [ "${URL_AUTO:-0}" = "1" ] || [ -n "${CLI_EXTERNAL_URL:-}" ] || return 0
+
+  local f cur bak port i
+  f="$(app_json_path)"
+  [ -f "$f" ] || return 0  # 首装尚未落盘时由 provision_settings 经 API 写入
+
+  cur="$(read_app_external_url "$f")"
+  if [ "${cur%/}" = "${EXTERNAL_URL%/}" ]; then
+    return 0
+  fi
+
+  log "同步控制台对外地址：${cur:-<空>} -> ${EXTERNAL_URL}（需短暂重启网关）"
+  bak="${f}.bak-$(date +%Y%m%d-%H%M%S)"
+  cp -a "$f" "$bak"
+
+  gateway_stop_service
+  if ! write_app_external_url "$f" "$EXTERNAL_URL" || ! app_json_valid "$f"; then
+    warn "控制台地址文件更新失败，已回滚：$f（备份 $bak）"
+    cp -a "$bak" "$f" 2>/dev/null || true
+    gateway_start_service
+    return 1
+  fi
+  gateway_start_service
+
+  port="$(port_of_listen)"
+  for i in 1 2 3 4 5 6; do
+    sleep 2
+    curl -fsS --max-time 6 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1 && break
+  done
+  if curl -fsS --max-time 6 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+    ok "控制台系统设置已对齐为 ${EXTERNAL_URL}，设备接入命令将使用 wss/https。"
+  else
+    warn "地址已写入 ${f}，但网关健康检查未通过；备份 ${bak}，请查 journalctl -u ddnsto-gateway。"
+  fi
+}
+
+# 手动维护地址（非自动、本次也未显式传参）且与安装器推导值不一致时，只提示不覆盖。
+warn_manual_url_mismatch() {
+  [ "${UPGRADE:-0}" = "1" ] || return 0
+  [ -n "${EXTERNAL_URL:-}" ] || return 0
+  [ "${URL_AUTO:-0}" = "1" ] && return 0
+  [ -n "${CLI_EXTERNAL_URL:-}" ] && return 0
+
+  local f cur
+  f="$(app_json_path)"
+  [ -f "$f" ] || return 0
+  cur="$(read_app_external_url "$f")"
+  if [ -n "$cur" ] && [ "${cur%/}" != "${EXTERNAL_URL%/}" ]; then
+    warn "安装器记录地址为 ${EXTERNAL_URL}，控制台系统设置仍为 ${cur}；升级不会覆盖你在控制台保存的值。"
+    warn "请在控制台「系统设置」改为 ${EXTERNAL_URL}，或用 --external-url 显式指定后重跑。"
+  fi
+}
+
 # 顺序：主域 -> 接入层 -> 证书策略 -> 对外地址（默认协议依赖证书计划）。
 prompt_domain
 choose_ingress
@@ -1370,22 +1486,29 @@ case "$INGRESS" in
   none)  print_manual_guide ;;
 esac
 
-# 证书结果确定后，再收敛“自动推导”的对外地址并回写 .env，随后登录控制台写入
-# /api/settings，避免把 https/wss 写到一个 443 尚未就绪的实例。
+# 证书结果确定后，再收敛“自动推导”的对外地址并回写 .env，避免把 https/wss
+# 写到一个 443 尚未就绪的实例。
 if [ "$INGRESS" = "nginx" ] && [ "$URL_AUTO" = "1" ]; then
-  prev_url="${EXTERNAL_URL}"
   if ensure_nginx_cert; then
     EXTERNAL_URL="https://${DOMAIN}"
   else
     EXTERNAL_URL="http://${DOMAIN}"
   fi
   persist_external_url
-  if [ "$UPGRADE" = "1" ] && [ "${prev_url%/}" != "${EXTERNAL_URL%/}" ]; then
-    warn "已按证书状态把 .env 对外地址更新为 ${EXTERNAL_URL}。升级不会覆盖控制台已保存的设置；若网页/Agent 仍显示旧地址，请在控制台「系统设置」同步修改，或用 --external-url 显式指定后重跑。"
-  fi
 fi
 
+# 命令行显式 --external-url 重跑（URL_AUTO 已在参数解析时置 0）：持久化该手动地址。
+if [ -n "${CLI_EXTERNAL_URL:-}" ] && [ "${UPGRADE:-0}" = "1" ]; then
+  persist_external_url
+fi
+
+# 首装通过登录 API 把主域/对外地址写入系统设置；升级因不重放初始化且密码可能已改而跳过。
 provision_settings
+
+# 升级或证书后补签时，把最终地址对齐到网关权威存储 app.json（仅自动模式/本次显式参数），
+# 必要时短暂停启网关；手动在控制台维护的地址不覆盖，仅在不一致时提示。
+reconcile_app_external_url
+warn_manual_url_mismatch
 
 echo
 echo "================================================================"

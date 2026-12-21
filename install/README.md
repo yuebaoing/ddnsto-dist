@@ -185,6 +185,12 @@ sudo CF_Token='<CF_API_Token>' bash /tmp/server-install.sh --domain example.com 
 > 更新到最新脚本并重跑即可。重跑（升级）不会再次弹出交互提问，请用上面的 `CF_Token` 环境变量或
 > `--cf-token` 参数显式传入。
 
+> **证书补签成功后，控制台/Agent 命令仍是 `ws://`？** 网关以控制台「系统设置」里的对外地址
+> （`data/app.json` 的 `external_url`）为权威，`.env` 中的 `EXTERNAL_URL` 仅作安装记录、网关运行时不读取。
+> 自动管理模式（`DDNSTO_URL_AUTO=1` 且本次未手动传 `--external-url`）下重跑安装器，会在证书就绪后停启一次
+> 网关并把该设置对齐为最终的 `https://`，Agent 命令随之变为 `wss://`；若该地址由你在控制台手动维护，
+> 安装器只提示、不覆盖，可在「系统设置」手动保存，或加 `--external-url https://<主域>` 显式重跑。
+
 #### 手动证书 / 仅 HTTP
 
 ```bash
