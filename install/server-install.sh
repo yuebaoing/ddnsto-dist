@@ -58,6 +58,13 @@ ok()   { printf "${c_green}[成功]${c_off} %s\n" "$*"; }
 warn() { printf "${c_yellow}[提示]${c_off} %s\n" "$*"; }
 die()  { printf "${c_red}[错误]${c_off} %s\n" "$*" >&2; exit 1; }
 
+# 仅用 -r /dev/tty 判断会在 root 且无控制终端（curl 管道/云面板）时误判为真，
+# 实际打开会报 ENXIO 并在 set -e 下中断；这里真实打开一次确认可交互。
+tty_available() {
+  [ -e /dev/tty ] || return 1
+  ( : < /dev/tty ) 2>/dev/null
+}
+
 usage() {
   cat <<'EOF'
 用法: server-install.sh [选项]
@@ -73,6 +80,7 @@ usage() {
       --base <url>          二进制/控制台下载根地址
       --version <ver>       版本，默认 latest
       --ingress <mode>      外网接入：nginx(默认首装) | lb(前置负载均衡/CDN) | acme(内置HTTPS) | none
+                            选择会记录到 .env(DDNSTO_INGRESS)，后续升级/覆盖安装默认沿用
       --acme                等价 --ingress acme
       --acme-email <mail>   内置 ACME 邮箱（--ingress acme 时建议提供）
       --tls-cert <path>     nginx HTTPS 证书 fullchain.pem（可选，需与 --tls-key 同时提供）
@@ -116,8 +124,9 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限：请用 sudo bash -s -- ... 运行。"
 
-# 保存命令行显式传入的对外地址，避免 source 同名变量时被旧配置覆盖
+# 保存命令行/环境显式传入值，避免 source .env 时被旧配置覆盖
 CLI_EXTERNAL_URL="$EXTERNAL_URL"
+CLI_INGRESS="$INGRESS"
 
 # 已存在配置时沿用域名/监听/管理员，避免升级时被默认值覆盖
 UPGRADE=0
@@ -129,6 +138,15 @@ if [ -f "$ENV_FILE" ]; then
   LISTEN="${LISTEN:-${LISTEN_ADDR:-0.0.0.0:8080}}"
   CONSOLE_USER="${CONSOLE_USER:-admin}"
   EXTERNAL_URL="${CLI_EXTERNAL_URL:-${EXTERNAL_URL:-}}"
+fi
+
+# 未通过命令行/环境显式指定 --ingress 时，沿用上次安装持久化的接入模式，
+# 避免覆盖安装/升级时静默回落到 none，导致已配置的 80/443 入口不再被维护。
+if [ "$CLI_INGRESS" = "auto" ] && [ -n "${DDNSTO_INGRESS:-}" ]; then
+  case "$DDNSTO_INGRESS" in
+    nginx|lb|acme|none) INGRESS="$DDNSTO_INGRESS" ;;
+    *) ;;
+  esac
 fi
 
 normalize_http_base() {
@@ -162,7 +180,7 @@ choose_ingress() {
     return 0
   fi
 
-  if [ ! -r /dev/tty ]; then
+  if ! tty_available; then
     # 非交互首装：默认本机 nginx 反代（对“域名直连”和“前置 LB 回源 80”都兼容）。
     INGRESS="nginx"
     return 0
@@ -188,12 +206,93 @@ MENU
   esac
 }
 
-# 仅首次安装（尚无 .env）时交互询问域名与对外 API；升级/重跑不阻塞。
-prompt_first_install() {
-  [ "$UPGRADE" = "1" ] && return 0
+is_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
 
+# 从 http(s) URL 中取出主机名（去掉 scheme、路径、端口、userinfo）。
+url_host() {
+  local rest h
+  rest="${1#*://}"
+  h="${rest%%[/?#]*}"
+  h="${h##*@}"
+  case "$h" in *:*) h="${h%:*}" ;; esac
+  printf '%s' "$h"
+}
+
+# 仅做 URL 语法级校验：scheme、非空 host、合法端口与主机名字符。
+# 宽容下划线（部分内网 DNS 记录会使用），不在这里判断“语义上是否像域名”。
+valid_http_base() {
+  local u="$1" host port
+  case "$u" in http://*|https://*) ;; *) return 1 ;; esac
+  [[ "$u" =~ [[:space:]] ]] && return 1
+  host="$(url_host "$u")"
+  [ -n "$host" ] || return 1
+  if is_ipv4 "$host"; then return 0; fi
+  [[ "$host" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  case "$host" in .*|*..*|*.) return 1 ;; esac
+  if [[ "$u" == *://*:*/* ]] || [[ "$u" == *://*:* ]]; then
+    # 仅在确实带端口段时校验端口（url_host 已剥离，这里从原始串取）。
+    local authority="${u#*://}"; authority="${authority%%[/?#]*}"; authority="${authority##*@}"
+    if [[ "$authority" == *:* ]]; then
+      port="${authority##*:}"
+      [[ "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+      { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } || return 1
+    fi
+  fi
+  return 0
+}
+
+# 证书是否已就位：命令行显式路径，或约定目录 /etc/nginx/certs/<domain>/。
+tls_material_ready() {
+  if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] && [ -f "$TLS_CERT" ] && [ -f "$TLS_KEY" ]; then
+    return 0
+  fi
+  [ -f "/etc/nginx/certs/${DOMAIN}/fullchain.pem" ] && \
+    [ -f "/etc/nginx/certs/${DOMAIN}/key.pem" ]
+}
+
+# 按“接入模式 + 证书是否就绪”推导默认对外基址，避免在只有 80 时打印 https 地址。
+default_external_url() {
+  if is_ipv4 "$DOMAIN"; then
+    if [ "$INGRESS" = "nginx" ]; then
+      if tls_material_ready; then printf 'https://%s' "$DOMAIN"; else printf 'http://%s' "$DOMAIN"; fi
+    else
+      printf 'http://%s:%s' "$DOMAIN" "${LISTEN##*:}"
+    fi
+    return 0
+  fi
+  case "$INGRESS" in
+    nginx)
+      if tls_material_ready; then printf 'https://%s' "$DOMAIN"; else printf 'http://%s' "$DOMAIN"; fi
+      ;;
+    acme|lb|none)
+      # acme 本机终止 TLS；lb 在边缘终止 TLS；none 由用户自行配置入口与证书。
+      printf 'https://%s' "$DOMAIN"
+      ;;
+    *)
+      printf 'http://%s' "$DOMAIN"
+      ;;
+  esac
+}
+
+# 语义可达性：语法合法，且当主域是公网 FQDN 时，主机不能是无法公网解析的无点短标签
+# （典型为误粘贴的穿透令牌，如 cfut_xxxxxxxx）。合法 CDN/LB/穿透域名本身含点，不受影响。
+external_url_acceptable() {
+  local u="$1" h
+  valid_http_base "$u" || return 1
+  if ! is_ipv4 "$DOMAIN" && [[ "$DOMAIN" == *.* ]]; then
+    h="$(url_host "$u")"
+    if ! is_ipv4 "$h" && [ "$h" != "localhost" ] && [[ "$h" != *.* ]]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# 首次安装询问主域名；升级/重跑不阻塞。
+prompt_domain() {
+  [ "$UPGRADE" = "1" ] && return 0
   if [ -z "$DOMAIN" ]; then
-    if [ ! -r /dev/tty ]; then
+    if ! tty_available; then
       die "首次安装必须提供 --domain <主域名>（泛解析需先指向本机，或在前置 LB 配置域名）；或在可交互终端运行按提示填写。"
     fi
     while [ -z "$DOMAIN" ]; do
@@ -201,25 +300,49 @@ prompt_first_install() {
       read -r DOMAIN < /dev/tty || true
     done
   fi
-
-  if [ -z "$EXTERNAL_URL" ]; then
-    local def input=""
-    if valid_host_label "$DOMAIN" && ! [[ "$DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      def="https://${DOMAIN}"
-    else
-      def="http://${DOMAIN}:8080"
-    fi
-    if [ -r /dev/tty ]; then
-      printf "对外 API / Agent 接入地址（回车用 %s；前置 CDN/LB 或内网直连可改成对应地址）: " "$def" > /dev/tty
-      read -r input < /dev/tty || true
-    fi
-    EXTERNAL_URL="${input:-$def}"
-  fi
-  EXTERNAL_URL="$(normalize_http_base "$EXTERNAL_URL")"
 }
 
-prompt_first_install
+# 首次安装询问对外 API/Agent 地址；默认值在接入模式确定后按实际协议推导。
+prompt_external_url() {
+  [ "$UPGRADE" = "1" ] && return 0
+
+  local def input candidate
+  def="$(default_external_url)"
+
+  if [ -n "$EXTERNAL_URL" ]; then
+    EXTERNAL_URL="$(normalize_http_base "$EXTERNAL_URL")"
+    if external_url_acceptable "$EXTERNAL_URL"; then
+      return 0
+    fi
+    warn "对外地址格式无效，或与公网主域不匹配（疑似误粘贴的令牌/短主机名）：${EXTERNAL_URL}"
+    if ! tty_available; then
+      warn "非交互安装回退为自动地址：${def}"
+      EXTERNAL_URL="$def"
+      return 0
+    fi
+    EXTERNAL_URL=""
+  fi
+
+  if tty_available; then
+    while [ -z "$EXTERNAL_URL" ]; do
+      printf "对外 API / Agent 接入地址（回车用 %s；前置 CDN/LB 或内网直连可改成对应地址）: " "$def" > /dev/tty
+      read -r input < /dev/tty || true
+      candidate="$(normalize_http_base "${input:-$def}")"
+      if external_url_acceptable "$candidate"; then
+        EXTERNAL_URL="$candidate"
+      else
+        warn "该地址不能作为公网入口（需 http(s)://完整域名或 IP[:端口]）：${candidate}"
+      fi
+    done
+  else
+    EXTERNAL_URL="$def"
+  fi
+}
+
+# 顺序：先确定主域，再选接入层（决定默认协议/端口），最后确认对外地址。
+prompt_domain
 choose_ingress
+prompt_external_url
 
 case "$INGRESS" in
   nginx|lb|acme|none) ;;
@@ -746,6 +869,12 @@ case "$METHOD" in
   *) die "未知 --method: $METHOD" ;;
 esac
 
+# 持久化本次接入模式，供后续升级/覆盖安装沿用（首装 heredoc 未含此键时在此补写）。
+if [ -f "$ENV_FILE" ]; then
+  grep -q '^DDNSTO_INGRESS=' "$ENV_FILE" 2>/dev/null \
+    || echo "DDNSTO_INGRESS=${INGRESS}" >> "$ENV_FILE"
+fi
+
 provision_settings
 
 # 接入层收敛（nginx 为本机幂等配置；lb/acme/none 输出对应指引）。
@@ -775,7 +904,18 @@ echo "----------------------------------------------------------------"
 echo "Agent 一键接入（以控制台「设备卡片」生成的命令为准，地址跟随系统设置）："
 echo "  curl -fsSL ${DOWNLOAD_BASE}/agent-install.sh | sudo bash -s -- --server ${AGENT_WS} --token <设备令牌>"
 if [ "$INGRESS" = "nginx" ] && [ "$INGRESS_RC" = "0" ]; then
-  echo "控制台地址: ${EXTERNAL_URL} （DNS/安全组生效后访问；本机已监听 80 反代）"
+  if tls_material_ready; then
+    echo "控制台地址: ${EXTERNAL_URL} （本机 nginx 已监听 80/443 并反代到 ${LISTEN}）"
+  else
+    echo "控制台地址: ${EXTERNAL_URL} （本机 nginx 已监听 80 并反代到 ${LISTEN}；当前为 HTTP）"
+    echo "  云防火墙/安全组：请在云控制台放行入方向 TCP 80（配置证书后再放行 443）。"
+    echo "  网关端口 ${LISTEN##*:} 仅需本机 nginx 回源，无需对公网开放。"
+    echo "  启用 HTTPS：将证书放到 /etc/nginx/certs/${DOMAIN}/fullchain.pem 与 key.pem 后重跑 --ingress nginx。"
+    echo "  泛域名 *.${DOMAIN} 需 DNS-01 签发（HTTP-01 不支持通配符），或使用前置 LB/CDN 证书。"
+  fi
+elif [ "$INGRESS" = "nginx" ]; then
+  warn "nginx 接入层未成功，网关本身仍在 ${LISTEN} 运行；按上方报错修复后可幂等重跑："
+  echo "  curl -fsSL ${DOWNLOAD_BASE}/server-install.sh | sudo bash -s -- --domain ${DOMAIN} --ingress nginx"
 elif [ "$INGRESS" = "lb" ]; then
   echo "请按上方 LB/CDN 回源清单配置后，通过 ${EXTERNAL_URL} 访问。"
 fi

@@ -99,14 +99,23 @@ irm https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-inst
 域名 `example.com` 与泛域名 `*.example.com` 的 A 记录先指向服务器：
 
 ```bash
+# 全新 VPS、域名已解析到本机：只给域名即可，非交互默认本机 nginx 接入（先 HTTP 80）
 curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
-  --domain example.com \
-  --external-url https://example.com
+  --domain example.com
 ```
 
-首次安装若未传 `--domain/--external-url` 且在终端运行，会依次询问主域名、对外 API 地址与**外网接入方式**；
-`--external-url`（别名 `--api`）留空时默认 `https://主域名`（纯 IP 时为 `http://IP:8080`），内网直连可填 `http://IP:8080`。
-服务健康检查通过后，脚本会用初始管理员登录并把主域名/对外地址写入控制台「系统设置」，
+首次安装在终端运行时依次询问**主域名 → 外网接入方式 → 对外 API 地址**；非交互（`curl | bash` 无 TTY）
+缺域名会直接报错并给出示例，不会挂起，接入方式默认 `nginx`。
+
+对外地址 `--external-url`（别名 `--api`）未显式提供时按“接入模式 + 证书是否就位”推导，保证打印的地址当前就能打开：
+
+- `nginx` 且尚无证书：`http://主域名`（监听 80）；放入证书或用 `--tls-cert/--tls-key` 后重跑则为 `https://主域名`；
+- `acme` / `lb`：`https://主域名`（分别由内置 ACME、前置 LB 终止 TLS）；
+- 纯 IP：`nginx` 为 `http://IP`，其余模式为 `http://IP:8080`；内网直连也可显式填 `http://IP:8080`。
+
+若填入的地址语法非法，或在公网主域下是无法解析的无点短令牌（例如误粘贴的 `cfut_xxxx`），交互时会要求重填、
+非交互时回退到上述自动地址并告警，不会把错误地址写入 `.env` 与控制台设置。
+服务健康检查通过后，脚本用初始管理员登录并把主域名/对外地址写入控制台「系统设置」，
 之后控制台生成的 Windows / Linux / Docker Compose 接入命令与 `.env`、`.yaml` 文件均跟随该地址。
 
 ### 外网接入方式 `--ingress`
@@ -119,7 +128,7 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 | `nginx`（首装默认） | 域名直连本机，或前置 LB/CDN 回源本机 80 | 安装 nginx，渲染 `/etc/nginx/conf.d/ddnsto.conf` 全量反代到网关，放行 firewalld、处理 SELinux；有证书则同时监听 443 |
 | `lb` | 火山 ALB/SLB、Cloudflare、宝塔等前置代理，直接回源网关端口 | 不装 nginx，输出回源端口/健康检查/Host/WebSocket/安全组清单 |
 | `acme` | 域名 A 记录直连本机、无前置代理，用内置 Let's Encrypt | 网关监听 80/443 自动签发（仅主域/www/已映射子域，**不含泛域名**） |
-| `none`（升级默认） | 已有 nginx/面板/自行处理 | 仅运行网关，打印手动要点 |
+| `none` | 已有 nginx/面板/自行处理 | 仅运行网关，打印手动要点 |
 
 前置负载均衡/CDN（边缘 HTTPS、HTTP 回源）示例——对外仍是 `https://域名`，源站按 LB 清单回源：
 
@@ -136,9 +145,14 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
   --tls-cert /path/fullchain.pem --tls-key /path/key.pem
 ```
 
-> 升级重跑时 `--ingress` 默认为 `none`，不会抢占或改动既有 nginx；需要用安装器收敛反代时显式加 `--ingress nginx`。
+> 接入模式会记录在 `.env` 的 `DDNSTO_INGRESS`。升级/覆盖安装且未显式传 `--ingress` 时沿用上次模式；
+> 旧版本没有该记录时保守取 `none`，不会抢占或改动既有 nginx，需要收敛反代可显式加 `--ingress nginx`（幂等）。
 > nginx 配置为**全量反代**（控制台也由网关输出），并保留前置 LB 的 `X-Forwarded-Proto`；源站 80 不做强制
 > HTTPS 跳转，避免“边缘 HTTPS + HTTP 回源”形成重定向循环。
+>
+> **云防火墙/安全组**：阿里云/腾讯云**轻量应用服务器**除机内 firewalld 外，还有一层控制台防火墙，
+> 需在云控制台放行入方向 TCP `80`（配置证书后再放行 `443`）；网关 `8080` 仅需本机 nginx 回源，
+> 无需对公网开放。`443 connection refused` 多为未配置证书/未监听，`8080 timeout` 多为云防火墙未放行。
 
 - 二进制模式（默认）：网关 `/opt/ddnsto/gateway`、控制台 `/opt/ddnsto/console`、
   配置 `/opt/ddnsto/.env`（600）、systemd 服务 `ddnsto-gateway`；
@@ -188,9 +202,9 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 | agent | `--method` / `-m` | `auto` / `binary` / `docker` |
 | agent | `--image` | Docker 镜像，默认 `jingxiang2.gd.ddnsto.com/ddnsto-agent:latest` |
 | server | `--domain` / `-d` | 主域名，首次必填（可交互补填） |
-| server | `--external-url` / `--api` | 对外 API / Agent 接入基址，默认 `https://主域名` |
+| server | `--external-url` / `--api` | 对外 API / Agent 接入基址；缺省按 `--ingress` 与证书推导（nginx 无证书为 `http://主域名`），非法/疑似误粘贴值会回退 |
 | server | `--listen` / `-l` | 监听地址，默认 `0.0.0.0:8080`；仅本机 nginx 反代且 LB 不直连端口时可用 `127.0.0.1:8080` |
-| server | `--ingress` | 外网接入：`nginx`（首装默认）/ `lb` / `acme` / `none`（升级默认）；`--acme` 为其快捷方式 |
+| server | `--ingress` | 外网接入：`nginx`（首装默认）/ `lb` / `acme` / `none`；升级默认沿用 `.env` 的 `DDNSTO_INGRESS`，无记录为 `none`；`--acme` 为快捷方式 |
 | server | `--tls-cert` / `--tls-key` | `nginx` 模式的 PEM 证书与私钥（也可放到 `/etc/nginx/certs/<域名>/`） |
 | server | `--acme-email` | `acme` 模式的 Let's Encrypt 邮箱 |
 | server | `--password` / `-p` | 初始管理员密码（不传随机生成，仅首次） |
