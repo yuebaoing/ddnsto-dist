@@ -926,7 +926,9 @@ issue_and_install_cert() {
   "$acme" --register-account -m "$ACME_EMAIL" >/dev/null 2>&1 || true
 
   if [ "$use_cf" = "1" ]; then
-    log "通过 Cloudflare DNS-01 申请证书（${DOMAIN} / www / *.${DOMAIN}）..."
+    # 注意：*.主域 已覆盖 www 等所有一级子域，不能再把 www 作为独立 SAN 一起请求，
+    # 否则 Let's Encrypt 返回 400 “redundant with a wildcard domain”。根域不在泛域内，需单独包含。
+    log "通过 Cloudflare DNS-01 申请证书（${DOMAIN} 与 *.${DOMAIN}，泛域已含 www）..."
     (
       if [ -n "$CF_Token" ]; then
         export CF_Token
@@ -936,7 +938,7 @@ issue_and_install_cert() {
         export CF_Email="$CF_Email"
       fi
       "$acme" --issue --dns dns_cf --ecc \
-        -d "$DOMAIN" -d "www.${DOMAIN}" -d "*.${DOMAIN}"
+        -d "$DOMAIN" -d "*.${DOMAIN}"
     ) >"$logf" 2>&1 || rc=$?
   else
     log "通过 HTTP-01 申请主域证书（${DOMAIN}、www.${DOMAIN}）..."
@@ -971,7 +973,7 @@ issue_and_install_cert() {
   TLS_CERT="$cdir/fullchain.pem"
   TLS_KEY="$cdir/key.pem"
   if cert_covers_wildcard "$TLS_CERT"; then
-    ok "泛域证书就绪：${DOMAIN} / www.${DOMAIN} / *.${DOMAIN}"
+    ok "泛域证书就绪：${DOMAIN} 与 *.${DOMAIN}（泛域已覆盖 www 等一级子域）"
   else
     ok "主域证书就绪：${DOMAIN}（含 www，若其解析有效）"
   fi

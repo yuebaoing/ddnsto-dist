@@ -156,7 +156,9 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 #### 泛域证书（Cloudflare DNS-01）
 
 设备访问使用 `*.example.com` 子域，而 HTTP-01 不能签发通配符证书。提供 Cloudflare 凭据后改用 DNS-01，
-一张证书同时覆盖 `example.com`、`www.example.com`、`*.example.com`，并为设备泛域子域开启 443：
+一张证书覆盖 `example.com` 与 `*.example.com`（泛域已包含 `www` 等所有一级子域），并为设备泛域子域开启 443。
+注意：DNS-01 订单**不能**再把 `www.example.com` 作为独立域名与 `*.example.com` 一起提交，否则 Let's Encrypt
+返回 `400 ... redundant with a wildcard domain`；根域 `example.com` 不在泛域范围内，仍需单独包含。
 
 ```bash
 # 自动化：API Token（建议仅授予该 Zone 的 DNS Edit 权限）
@@ -176,6 +178,12 @@ sudo CF_Token='<CF_API_Token>' bash /tmp/server-install.sh --domain example.com 
 
 未取得泛域证书时，设备子域 `*.example.com` 仍走 80 全量反代（不会强制跳转到证书名称不匹配的 443），
 主域控制台与 API 正常使用 HTTPS。
+
+> **填写了 Cloudflare Token 却没保存/没签发？** Token 不会写入 `/opt/ddnsto/.env` 或控制台数据库；
+> 只有 DNS-01 流程真正走通后，acme.sh 才会把它保存到 `/root/.acme.sh`（`SAVED_CF_Token`）用于自动续期。
+> 若订单在创建阶段就失败（例如旧版误带 `www` 触发 400），则不会调用 Cloudflare、也不会留下凭据，
+> 更新到最新脚本并重跑即可。重跑（升级）不会再次弹出交互提问，请用上面的 `CF_Token` 环境变量或
+> `--cf-token` 参数显式传入。
 
 #### 手动证书 / 仅 HTTP
 
