@@ -161,7 +161,7 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 ```bash
 # 自动化：API Token（建议仅授予该 Zone 的 DNS Edit 权限）
 curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
-  --domain example.com --ingress nginx --cf-token '<CF_API_Token>' [--cf-account-id '<AccountID>']
+  --domain example.com --ingress nginx --tls on --cf-token '<CF_API_Token>' [--cf-account-id '<AccountID>']
 
 # 也支持 Global API Key 方式：--cf-key '<KEY>' --cf-email '<CF登录邮箱>'
 ```
@@ -171,7 +171,7 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 
 ```bash
 curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh -o /tmp/server-install.sh
-sudo CF_Token='<CF_API_Token>' bash /tmp/server-install.sh --domain example.com --ingress nginx
+sudo CF_Token='<CF_API_Token>' bash /tmp/server-install.sh --domain example.com --ingress nginx --tls on
 ```
 
 未取得泛域证书时，设备子域 `*.example.com` 仍走 80 全量反代（不会强制跳转到证书名称不匹配的 443），
@@ -221,8 +221,16 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 - `1`：网关本机健康检查失败，或 nginx 安装 / `nginx -t` / 反代健康检查失败；
 - `2`：nginx 与 HTTP 可用，但 HTTPS 证书自动签发失败（对外地址已收敛为 `http://主域`，避免生成不可用的 `wss://`）。
 
-失败时结尾会打印可复制的幂等重跑命令；修好 DNS 解析、80/443 安全组或 Cloudflare 凭据后直接重跑即可，
-程序、`data/` 与 `.env` 均保留。`lb/acme/none` 模式分别输出回源清单、内置证书说明或手动反代/安全组要点。
+失败时结尾会打印可复制的幂等重跑命令（已带 `--tls on`，升级/修复场景也会强制重试签发）；修好 DNS 解析、
+80/443 安全组或 Cloudflare 凭据后直接重跑即可，程序、`data/` 与 `.env` 均保留。`lb/acme/none` 模式分别输出回源清单、
+内置证书说明或手动反代/安全组要点。
+
+HTTP-01 校验回连为 `403` 时，通常是严格 umask 导致 `/var/www` 校验目录不可被 nginx 读取，新版会自动把
+webroot 目录修正为 `755`；手动修复可执行：
+
+```bash
+chmod 755 /var/www /var/www/acme /var/www/acme/.well-known /var/www/acme/.well-known/acme-challenge
+```
 
 ## 3. 产物与校验
 

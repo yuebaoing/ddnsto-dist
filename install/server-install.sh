@@ -183,6 +183,10 @@ if [ -f "$ENV_FILE" ]; then
   LISTEN="${LISTEN:-${LISTEN_ADDR:-0.0.0.0:8080}}"
   CONSOLE_USER="${CONSOLE_USER:-admin}"
   EXTERNAL_URL="${CLI_EXTERNAL_URL:-${EXTERNAL_URL:-}}"
+  # 继承“地址是否由安装器自动管理”；命令行显式传入 --external-url 时视为手动，
+  # 后续证书状态变化不得自动改写它。
+  URL_AUTO="${DDNSTO_URL_AUTO:-0}"
+  [ -n "$CLI_EXTERNAL_URL" ] && URL_AUTO=0
 fi
 
 # 未通过命令行/环境显式指定 --ingress 时，沿用上次安装持久化的接入模式，
@@ -521,10 +525,16 @@ ensure_swap() {
 # 证书状态最终确定后，把自动推导的 EXTERNAL_URL 同步回 .env（网关实际以 /api/settings 为准）。
 persist_external_url() {
   [ -f "$ENV_FILE" ] || return 0
+  local auto="${URL_AUTO:-0}"
   if grep -q '^EXTERNAL_URL=' "$ENV_FILE"; then
     sed -i "s|^EXTERNAL_URL=.*|EXTERNAL_URL=${EXTERNAL_URL}|" "$ENV_FILE"
   else
     echo "EXTERNAL_URL=${EXTERNAL_URL}" >> "$ENV_FILE"
+  fi
+  if grep -q '^DDNSTO_URL_AUTO=' "$ENV_FILE"; then
+    sed -i "s|^DDNSTO_URL_AUTO=.*|DDNSTO_URL_AUTO=${auto}|" "$ENV_FILE"
+  else
+    echo "DDNSTO_URL_AUTO=${auto}" >> "$ENV_FILE"
   fi
 }
 
@@ -865,18 +875,27 @@ cert_covers_wildcard() {
     | grep -qi "\*\.\(${DOMAIN}\)\([^A-Za-z0-9._-]\|$\)"
 }
 
+# acme 可执行路径通过全局变量返回，而不是 stdout：本函数的安装过程日志若走
+# stdout，会被 `acme="$(ensure_acme_sh)"` 一并捕获，把日志行混进命令路径，
+# 导致首次安装后执行 acme 时报“没有那个文件或目录”。
+ACME_BIN=""
 ensure_acme_sh() {
-  local acme="${ACME_HOME}/acme.sh"
-  if [ -x "$acme" ]; then
-    printf '%s' "$acme"; return 0
+  ACME_BIN="${ACME_HOME}/acme.sh"
+  if [ -x "$ACME_BIN" ]; then
+    return 0
   fi
-  command -v curl >/dev/null 2>&1 || return 1
-  log "安装 acme.sh（Let's Encrypt 客户端）..."
+  if ! command -v curl >/dev/null 2>&1; then
+    warn "未找到 curl，无法安装 acme.sh。" >&2
+    ACME_BIN=""
+    return 1
+  fi
+  log "安装 acme.sh（Let's Encrypt 客户端）..." >&2
   ACME_EMAIL="${ACME_EMAIL:-admin@${DOMAIN}}"
   if curl -fsSL https://get.acme.sh | sh -s email="$ACME_EMAIL" >/tmp/ddnsto-acme-install.log 2>&1; then
-    [ -x "$acme" ] && { printf '%s' "$acme"; return 0; }
+    [ -x "$ACME_BIN" ] && return 0
   fi
   cat /tmp/ddnsto-acme-install.log >&2 2>/dev/null || true
+  ACME_BIN=""
   return 1
 }
 
@@ -884,8 +903,10 @@ ensure_acme_sh() {
 # 有 Cloudflare 凭据：DNS-01，一张证书覆盖 主域/www/泛域；否则 HTTP-01 仅主域(+www)。
 issue_and_install_cert() {
   is_fqdn_domain || return 1
-  local acme cdir logf rc=0 use_cf=0
-  acme="$(ensure_acme_sh)" || return 1
+  local cdir logf rc=0 use_cf=0 acme
+  ensure_acme_sh || return 1
+  acme="$ACME_BIN"
+  [ -x "$acme" ] || return 1
   cdir="$(cert_dir)"
   mkdir -p "$cdir"
   ACME_EMAIL="${ACME_EMAIL:-admin@${DOMAIN}}"
@@ -1174,6 +1195,15 @@ configure_nginx() {
 
   mkdir -p /etc/nginx/conf.d "${ACME_WEBROOT}/.well-known/acme-challenge"
 
+  # 严格 umask(077) 下首次创建的 /var/www 可能是 700，nginx worker 无法穿越
+  # 目录读取 ACME challenge，Let's Encrypt 回连会得到 403。仅放开目录遍历/读。
+  chmod 755 "$ACME_WEBROOT" \
+    "$ACME_WEBROOT/.well-known" \
+    "$ACME_WEBROOT/.well-known/acme-challenge" 2>/dev/null || true
+  case "$ACME_WEBROOT" in
+    /var/www/*) chmod 755 /var/www 2>/dev/null || true ;;
+  esac
+
   # RHEL 系 SELinux：允许 nginx 读 ACME webroot、回源本机端口，否则会 403/502。
   if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
     chcon -R -t httpd_sys_content_t "$ACME_WEBROOT" 2>/dev/null || true
@@ -1309,7 +1339,7 @@ print_manual_guide() {
   2) 云安全组/防火墙放行 80/443，以及 TCP 映射端口段 ${TCP_PORT_MIN:-20000}-${TCP_PORT_MAX:-20050} 和自定义端口；
   3) 本机 nginx 反代可重跑：
        curl -fsSL ${DOWNLOAD_BASE}/server-install.sh | sudo bash -s -- \\
-         --domain ${DOMAIN} --external-url ${EXTERNAL_URL} --ingress nginx
+         --domain ${DOMAIN} --external-url ${EXTERNAL_URL} --ingress nginx --tls on
      参考模板：${OPT_DIR}/nginx-ddnsto.conf.example
   4) 泛域名证书需 DNS-01（HTTP-01 不能签发通配符），或使用前置 LB 证书。
 ----------------------------------------------------------------
@@ -1341,12 +1371,16 @@ esac
 # 证书结果确定后，再收敛“自动推导”的对外地址并回写 .env，随后登录控制台写入
 # /api/settings，避免把 https/wss 写到一个 443 尚未就绪的实例。
 if [ "$INGRESS" = "nginx" ] && [ "$URL_AUTO" = "1" ]; then
+  prev_url="${EXTERNAL_URL}"
   if ensure_nginx_cert; then
     EXTERNAL_URL="https://${DOMAIN}"
   else
     EXTERNAL_URL="http://${DOMAIN}"
   fi
   persist_external_url
+  if [ "$UPGRADE" = "1" ] && [ "${prev_url%/}" != "${EXTERNAL_URL%/}" ]; then
+    warn "已按证书状态把 .env 对外地址更新为 ${EXTERNAL_URL}。升级不会覆盖控制台已保存的设置；若网页/Agent 仍显示旧地址，请在控制台「系统设置」同步修改，或用 --external-url 显式指定后重跑。"
+  fi
 fi
 
 provision_settings
@@ -1378,7 +1412,7 @@ echo "----------------------------------------------------------------"
 echo "Agent 一键接入（以控制台「设备卡片」生成的命令为准，地址跟随系统设置）："
 echo "  curl -fsSL ${DOWNLOAD_BASE}/agent-install.sh | sudo bash -s -- --server ${AGENT_WS} --token <设备令牌>"
 
-RERUN_NGINX="curl -fsSL ${DOWNLOAD_BASE}/server-install.sh | sudo bash -s -- --domain ${DOMAIN} --ingress nginx"
+RERUN_NGINX="curl -fsSL ${DOWNLOAD_BASE}/server-install.sh | sudo bash -s -- --domain ${DOMAIN} --ingress nginx --tls on"
 
 if [ "$INGRESS" = "nginx" ]; then
   if [ "$INGRESS_RC" = "0" ] && ensure_nginx_cert; then
