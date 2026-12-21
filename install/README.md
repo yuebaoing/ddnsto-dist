@@ -179,6 +179,26 @@ sudo CF_Token='<CF_API_Token>' bash /tmp/server-install.sh --domain example.com 
 未取得泛域证书时，设备子域 `*.example.com` 仍走 80 全量反代（不会强制跳转到证书名称不匹配的 443），
 主域控制台与 API 正常使用 HTTPS。
 
+#### 控制台新增前缀后自动签发（HTTP-01）
+
+没有 Cloudflare 泛域证书时，`nginx` 模式会安装 `ddnsto-cert-reconcile.timer`（开机后约 90 秒首次运行，
+之后每 2 分钟一次）。它读取 `data/app.json` 中已启用的域名型映射前缀，发现当前证书缺少对应 SAN 时，
+自动用 HTTP-01 重签一张包含 **根域 + `www` + 全部前缀** 的证书并 `reload nginx`，无需手动操作：
+
+- 前提：`*.example.com` 泛解析（或至少每个前缀的 A 记录）指向本机，且公网 80 的 ACME 校验路径可达。
+- 新增前缀后最多等待一个周期；想立即生效可幂等重跑安装器，或手动执行
+  `sudo /opt/ddnsto/bin/ddnsto-cert-reconcile.sh`，日志用
+  `journalctl -u ddnsto-cert-reconcile` 查看。
+- 已签发 DNS-01 泛域证书（SAN 含 `*.example.com`）时该任务直接跳过；通过 `--tls-cert/--tls-key`
+  指定的外部证书也不会被接管。
+- 四层映射（TCP/RDP/SSH/VNC）不使用域名前缀，不参与证书签发。
+
+> **外网域名返回 502/503？先核对内网地址协议。** 网关到 Agent 再到目标服务这一段使用你在
+> 「内网地址」里选择的协议：目标端口若是明文 HTTP（例如 `http://<内网IP>:<端口>`），协议却选成
+> HTTPS，会在 TLS 握手阶段快速失败并由网关返回 502。可在内网机器用
+> `curl -I http://<host>:<port>` 与 `curl -kI https://<host>:<port>` 对比确认后，在控制台编辑该映射。
+> 注意：浏览器到公网域名的 HTTPS 与 Agent 回源到内网的 HTTP 是两段独立连接，内网用 HTTP 不影响外网以 HTTPS 访问。
+
 > **填写了 Cloudflare Token 却没保存/没签发？** Token 不会写入 `/opt/ddnsto/.env` 或控制台数据库；
 > 只有 DNS-01 流程真正走通后，acme.sh 才会把它保存到 `/root/.acme.sh`（`SAVED_CF_Token`）用于自动续期。
 > 若订单在创建阶段就失败（例如旧版误带 `www` 触发 400），则不会调用 Cloudflare、也不会留下凭据，

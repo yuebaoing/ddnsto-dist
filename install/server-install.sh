@@ -1413,6 +1413,180 @@ configure_nginx() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# 前缀子域证书自动对齐（HTTP-01）。
+# nginx 模式且未使用 DNS-01 泛域证书时，控制台后续新增的“外网域名”前缀不会
+# 出现在首装证书 SAN 中。这里生成一个独立脚本，由 systemd timer 周期执行：
+# 从 data/app.json 读取已启用的域名型前缀，缺哪个就用 webroot HTTP-01 重签
+# （根域 + www + 全部前缀），安装到约定证书目录并 reload nginx。
+# 已覆盖 *.主域 的 DNS-01 证书、或用户通过 --tls-cert 提供的外部证书不接管。
+# ---------------------------------------------------------------------------
+CERT_RECONCILE_BIN="${OPT_DIR}/bin/ddnsto-cert-reconcile.sh"
+
+install_cert_reconciler() {
+  [ "$INGRESS" = "nginx" ] || return 0
+  command -v systemctl >/dev/null 2>&1 || {
+    warn "无 systemd，跳过证书自动对齐定时器；需要时可手动运行 ${CERT_RECONCILE_BIN}。"
+    return 0
+  }
+
+  mkdir -p "${OPT_DIR}/bin"
+  cat > "$CERT_RECONCILE_BIN" <<'DDNSTO_RECONCILE_EOF'
+#!/usr/bin/env bash
+# 由 ddnsto server-install.sh 生成：按控制台映射前缀自动补齐 HTTP-01 证书。
+# 无新增前缀时静默退出；日志：journalctl -u ddnsto-cert-reconcile。
+set -uo pipefail
+
+ENV_FILE="/opt/ddnsto/.env"
+[ -f "$ENV_FILE" ] || exit 0
+
+env_val() {
+  awk -F= -v k="$1" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$ENV_FILE" 2>/dev/null
+}
+
+DOMAIN="$(env_val MAIN_DOMAIN)"
+INGRESS_MODE="$(env_val DDNSTO_INGRESS)"
+WEBROOT="$(env_val DDNSTO_ACME_WEBROOT)"; WEBROOT="${WEBROOT:-/var/www/acme}"
+ACME_HOME_DIR="$(env_val ACME_HOME)"; ACME_HOME_DIR="${ACME_HOME_DIR:-/root/.acme.sh}"
+ACME="$ACME_HOME_DIR/acme.sh"
+APP_JSON="/opt/ddnsto/data/app.json"
+
+[ "$INGRESS_MODE" = "nginx" ] || exit 0
+[ -n "$DOMAIN" ] || exit 0
+case "$DOMAIN" in *.*) ;; *) exit 0 ;; esac
+[ -x "$ACME" ] || exit 0
+[ -f "$APP_JSON" ] || exit 0
+
+CERT_DIR="/etc/nginx/certs/$DOMAIN"
+CERT="$CERT_DIR/fullchain.pem"
+KEY="$CERT_DIR/key.pem"
+
+# 只接管安装器约定目录内由 acme.sh 管理的证书；--tls-cert 外部证书不动。
+[ -f "$CERT" ] && [ -f "$KEY" ] || exit 0
+
+# DNS-01 泛域证书已覆盖所有一级子域，无需再按前缀做 HTTP-01。
+SAN_RAW="$(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null || true)"
+if printf '%s' "$SAN_RAW" | tr ',' '\n' | sed -E 's/^[[:space:]]*DNS://; s/[[:space:]]*$//' \
+    | grep -Fqx "*.$DOMAIN"; then
+  exit 0
+fi
+
+# 读取启用中的域名型映射前缀（排除 TCP/RDP/SSH/VNC 等四层映射），仅保留合法 DNS 标签。
+SUBS=()
+while IFS= read -r p; do
+  [ -n "$p" ] && SUBS+=("$p")
+done < <(python3 - "$APP_JSON" <<'PY'
+import json, sys, re
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f)
+except Exception:
+    sys.exit(0)
+tcp = {"tcp", "rdp", "ssh", "vnc"}
+seen = set()
+for m in d.get("mappings", []) or []:
+    if not m.get("enabled", True):
+        continue
+    if str(m.get("protocol", "")).lower() in tcp:
+        continue
+    p = str(m.get("prefix", "") or "").strip().lower()
+    if p == "www" or p in seen:
+        continue
+    if re.fullmatch(r"[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?", p):
+        seen.add(p)
+        print(p)
+PY
+)
+
+# 期望 SAN：根域 + www（安装器默认包含）+ 全部业务前缀。
+WANT=("$DOMAIN" "www.$DOMAIN")
+for p in ${SUBS[@]+"${SUBS[@]}"}; do
+  WANT+=("$p.$DOMAIN")
+done
+
+SAN_LIST="$(printf '%s' "$SAN_RAW" | tr ',' '\n' \
+  | sed -E 's/^[[:space:]]*DNS://; s/[[:space:]]*$//')"
+
+missing=0
+for d in "${WANT[@]}"; do
+  if ! printf '%s\n' "$SAN_LIST" | grep -Fqx "$d"; then
+    missing=1
+    break
+  fi
+done
+[ "$missing" = "0" ] && exit 0
+
+echo "[ddnsto-cert] 前缀集合变化，重新签发 $DOMAIN 证书：${WANT[*]}"
+mkdir -p "$CERT_DIR"
+"$ACME" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+
+issue_cert() { # $1=是否包含 www
+  local with_www="$1"
+  local args=(--issue --ecc --webroot "$WEBROOT" -d "$DOMAIN")
+  [ "$with_www" = "1" ] && args+=(-d "www.$DOMAIN")
+  local p
+  for p in ${SUBS[@]+"${SUBS[@]}"}; do
+    args+=(-d "$p.$DOMAIN")
+  done
+  "$ACME" "${args[@]}"
+}
+
+# www 可能未单独解析/校验失败；去掉 www 重试，优先保证业务前缀与根域。
+if ! issue_cert 1; then
+  echo "[ddnsto-cert] 含 www 的签发未成功，去掉 www 重试..." >&2
+  issue_cert 0 || { echo "[ddnsto-cert] 签发失败，等待下次定时器重试。" >&2; exit 1; }
+fi
+
+"$ACME" --install-cert --ecc -d "$DOMAIN" \
+  --key-file "$KEY" \
+  --fullchain-file "$CERT" \
+  --reloadcmd "nginx -t >/dev/null 2>&1 && systemctl reload nginx" || exit 1
+chmod 600 "$KEY" 2>/dev/null || true
+echo "[ddnsto-cert] 证书已更新并 reload nginx：${WANT[*]}"
+exit 0
+DDNSTO_RECONCILE_EOF
+  chmod 0755 "$CERT_RECONCILE_BIN"
+
+  cat > /etc/systemd/system/ddnsto-cert-reconcile.service <<'DDNSTO_SVC_EOF'
+[Unit]
+Description=DDNSTO prefix certificate reconcile (HTTP-01)
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ddnsto/bin/ddnsto-cert-reconcile.sh
+DDNSTO_SVC_EOF
+
+  cat > /etc/systemd/system/ddnsto-cert-reconcile.timer <<'DDNSTO_TIMER_EOF'
+[Unit]
+Description=Run DDNSTO prefix certificate reconcile periodically
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=2min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+DDNSTO_TIMER_EOF
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now ddnsto-cert-reconcile.timer >/dev/null 2>&1 || true
+}
+
+run_cert_reconcile_once() {
+  [ "$INGRESS" = "nginx" ] || return 0
+  [ -x "$CERT_RECONCILE_BIN" ] || return 0
+  ensure_nginx_cert >/dev/null 2>&1 || return 0
+  log "对齐控制台前缀子域证书（HTTP-01，已覆盖则跳过）..."
+  if "$CERT_RECONCILE_BIN"; then
+    ok "前缀子域证书对齐完成。"
+  else
+    warn "部分前缀证书暂未签发，定时器会继续重试；请确认该前缀已泛解析到本机且 80 可访问。"
+  fi
+}
+
 print_lb_guide() {
   local port
   port="$(port_of_listen)"
@@ -1485,6 +1659,12 @@ case "$INGRESS" in
   acme)  print_acme_guide ;;
   none)  print_manual_guide ;;
 esac
+
+# nginx 模式安装“按映射前缀自动补 HTTP-01 证书”的定时器，并立即对齐一次。
+if [ "$INGRESS" = "nginx" ]; then
+  install_cert_reconciler || true
+  run_cert_reconcile_once || true
+fi
 
 # 证书结果确定后，再收敛“自动推导”的对外地址并回写 .env，避免把 https/wss
 # 写到一个 443 尚未就绪的实例。
