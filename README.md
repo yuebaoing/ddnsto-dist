@@ -43,6 +43,43 @@ Windows 不提供服务端原生二进制；在统一菜单选择「服务端」
 
 > 脚本会自动识别 `amd64/arm64`、校验 SHA256，并注册开机自启（systemd / Windows 计划任务 / Docker），可重复执行用于升级。
 
+## 安装后登录与管理员密码（装完不知道密码必看）
+
+服务端安装结束时，终端会**直接打印控制台地址、用户名和初始密码**；密码只在首次初始化时生成一次。
+
+滚屏错过、或之后想确认密码，在服务器上执行：
+
+```bash
+sudo /opt/ddnsto/bin/ddnsto-account
+```
+
+它会显示控制台地址与用户名，并自动判断 `.env` 里的初始密码是否仍是当前登录密码：
+
+- 未在网页改过密码：直接显示当前密码；
+- 已修改：提示密码以网页修改后的为准（哈希无法反查），不会显示一串已失效的旧密码。
+
+忘记密码时可直接重置（至少 8 位；会备份旧认证数据、清空旧登录会话并重启网关，systemd 与 Docker 部署均适用）：
+
+```bash
+sudo /opt/ddnsto/bin/ddnsto-reset-password            # 交互输入，直接回车则随机生成
+sudo /opt/ddnsto/bin/ddnsto-reset-password '你的新密码'
+```
+
+尚未在控制台改密时，也可以直接查看首次引导密码：
+
+```bash
+sudo grep -E '^CONSOLE_(USER|PASSWORD)=' /opt/ddnsto/.env
+```
+
+想在安装时就固定密码，给服务端安装命令追加 `-p`（仅首次初始化生效）：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --domain 你的域名 --ingress nginx -p '你的初始密码'
+```
+
+> 覆盖升级、保留 `/opt/ddnsto` 时，账号、映射与设备均不变；只有清空 `/opt/ddnsto` 或重装系统才会重新生成随机密码，此时 Agent 需重新接入、域名映射需重新添加。完整说明见 [`install/README.md`](./install/README.md#管理员账号查看与密码重置)。
+
 ## 服务端外网接入（域名打不开 / 503 必看）
 
 服务端网关安装后默认监听 `8080` 端口；**域名能否从外网打开，取决于 80/443 接入层如何回源**。安装时通过 `--ingress` 指定接入形态：
