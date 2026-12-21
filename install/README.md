@@ -36,6 +36,11 @@ Windows 统一入口原生安装客户端；选择「服务端」时会给出 Li
 
 统一入口只负责选择角色、下载并校验对应的 `server-install.sh` / `agent-install.sh`（Windows 为 `agent-install.ps1`），其余参数原样透传。下面各节是直接调用分组件脚本的高级用法。
 
+> **装完不知道账号密码？** 安装结束时终端会直接打印控制台地址、用户名和初始密码；滚屏错过也没关系，
+> 在服务器执行 `sudo /opt/ddnsto/bin/ddnsto-account` 即可查看（会自动判断密码是否已在网页修改）。
+> 忘记密码用 `sudo /opt/ddnsto/bin/ddnsto-reset-password` 重置。详见
+> [管理员账号查看与密码重置](#管理员账号查看与密码重置)。
+
 ---
 
 ## 1. 内网 Agent（被访问网络里常开的一台机器即可）
@@ -107,6 +112,10 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 首次安装在终端依次询问 **主域名 → 外网接入方式 → 是否自动 HTTPS（邮箱 / 可选 Cloudflare Token）→ 对外 API 地址**；
 非交互（`curl | bash` 无 TTY）缺域名会直接报错并给出示例，不会挂起，接入方式默认 `nginx`、证书策略默认 `auto`
 （HTTP-01 自动签发，邮箱缺省 `admin@主域`）。仅需 HTTP 时加 `--tls off`。
+
+安装成功后结尾会打印控制台地址、用户名与初始密码；若错过输出，在服务器运行
+`sudo /opt/ddnsto/bin/ddnsto-account` 查看，或用 `sudo /opt/ddnsto/bin/ddnsto-reset-password` 重置，
+详见[管理员账号查看与密码重置](#管理员账号查看与密码重置)。
 
 对外地址 `--external-url`（别名 `--api`）未显式提供、且由安装器自动推导时，按“接入模式 + 证书状态/签发计划”收敛，保证打印的地址当前就能打开：
 
