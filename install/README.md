@@ -96,26 +96,30 @@ irm https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-inst
 
 ## 2. 公网网关服务端（一台 Linux VPS）
 
-域名 `example.com` 与泛域名 `*.example.com` 的 A 记录先指向服务器：
+域名 `example.com`（建议同时配置 `www` 与泛域名 `*.example.com`）的 A 记录先指向服务器，并在云安全组放行入方向 TCP `80/443`：
 
 ```bash
-# 全新 VPS、域名已解析到本机：只给域名即可，非交互默认本机 nginx 接入（先 HTTP 80）
+# 全新 VPS、域名已解析到本机：默认 nginx 接入并自动申请主域证书，装完即为 https
 curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
   --domain example.com
 ```
 
-首次安装在终端运行时依次询问**主域名 → 外网接入方式 → 对外 API 地址**；非交互（`curl | bash` 无 TTY）
-缺域名会直接报错并给出示例，不会挂起，接入方式默认 `nginx`。
+首次安装在终端依次询问 **主域名 → 外网接入方式 → 是否自动 HTTPS（邮箱 / 可选 Cloudflare Token）→ 对外 API 地址**；
+非交互（`curl | bash` 无 TTY）缺域名会直接报错并给出示例，不会挂起，接入方式默认 `nginx`、证书策略默认 `auto`
+（HTTP-01 自动签发，邮箱缺省 `admin@主域`）。仅需 HTTP 时加 `--tls off`。
 
-对外地址 `--external-url`（别名 `--api`）未显式提供时按“接入模式 + 证书是否就位”推导，保证打印的地址当前就能打开：
+对外地址 `--external-url`（别名 `--api`）未显式提供、且由安装器自动推导时，按“接入模式 + 证书状态/签发计划”收敛，保证打印的地址当前就能打开：
 
-- `nginx` 且尚无证书：`http://主域名`（监听 80）；放入证书或用 `--tls-cert/--tls-key` 后重跑则为 `https://主域名`；
+- `nginx` 且证书已就位或本次将自动签发：`https://主域名`；若签发最终失败，会回退为 `http://主域名` 并以非零退出码结束，避免生成连不上的 `wss://`；
+- `--tls off`、纯 IP：`http://主域名` / `http://IP`；
 - `acme` / `lb`：`https://主域名`（分别由内置 ACME、前置 LB 终止 TLS）；
-- 纯 IP：`nginx` 为 `http://IP`，其余模式为 `http://IP:8080`；内网直连也可显式填 `http://IP:8080`。
+- 其余模式纯 IP 为 `http://IP:8080`；内网直连也可显式填 `http://IP:8080`。
+
+> 手动输入或命令行显式传入的 `--external-url` 会被原样尊重，证书失败时只告警、不自动改写；只有“回车采用默认值/非交互自动值”会随证书结果在 `http/https` 间收敛并回写 `.env`。
 
 若填入的地址语法非法，或在公网主域下是无法解析的无点短令牌（例如误粘贴的 `cfut_xxxx`），交互时会要求重填、
 非交互时回退到上述自动地址并告警，不会把错误地址写入 `.env` 与控制台设置。
-服务健康检查通过后，脚本用初始管理员登录并把主域名/对外地址写入控制台「系统设置」，
+nginx/证书与本机健康检查通过后，脚本才用初始管理员登录并把最终主域名/对外地址写入控制台「系统设置」，
 之后控制台生成的 Windows / Linux / Docker Compose 接入命令与 `.env`、`.yaml` 文件均跟随该地址。
 
 ### 外网接入方式 `--ingress`
@@ -125,7 +129,7 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 
 | 模式 | 适用场景 | 安装器动作 |
 |---|---|---|
-| `nginx`（首装默认） | 域名直连本机，或前置 LB/CDN 回源本机 80 | 安装 nginx，渲染 `/etc/nginx/conf.d/ddnsto.conf` 全量反代到网关，放行 firewalld、处理 SELinux；有证书则同时监听 443 |
+| `nginx`（首装默认） | 域名直连本机，或前置 LB/CDN 回源本机 80 | 低内存机自动创建 swap；安装 nginx 并渲染 `/etc/nginx/conf.d/ddnsto.conf`；域名模式自动签发证书、配置 80/443 与跳转，放行 firewalld、处理 SELinux |
 | `lb` | 火山 ALB/SLB、Cloudflare、宝塔等前置代理，直接回源网关端口 | 不装 nginx，输出回源端口/健康检查/Host/WebSocket/安全组清单 |
 | `acme` | 域名 A 记录直连本机、无前置代理，用内置 Let's Encrypt | 网关监听 80/443 自动签发（仅主域/www/已映射子域，**不含泛域名**） |
 | `none` | 已有 nginx/面板/自行处理 | 仅运行网关，打印手动要点 |
@@ -137,22 +141,66 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
   --domain example.com --external-url https://example.com --ingress lb
 ```
 
-本机 nginx 反代示例（已有证书可一并指定；泛域名证书请用 DNS-01 放到 `/etc/nginx/certs/example.com/`）：
+#### 自动 HTTPS（默认）
+
+域名已解析且 80 可达时，`nginx` 模式默认通过 [acme.sh](https://acme.sh) 以 HTTP-01 申请
+`example.com` 与 `www.example.com`，安装到 `/etc/nginx/certs/example.com/`，并自动配置：
+80 保留 `/.well-known/acme-challenge/` 续期校验路径、其余请求 301 到 443，443 全量反代网关。
+acme.sh 的定时任务会自动续期并 `reload nginx`。
 
 ```bash
 curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
-  --domain example.com --external-url https://example.com --ingress nginx \
+  --domain example.com --ingress nginx --tls on --acme-email admin@example.com
+```
+
+#### 泛域证书（Cloudflare DNS-01）
+
+设备访问使用 `*.example.com` 子域，而 HTTP-01 不能签发通配符证书。提供 Cloudflare 凭据后改用 DNS-01，
+一张证书同时覆盖 `example.com`、`www.example.com`、`*.example.com`，并为设备泛域子域开启 443：
+
+```bash
+# 自动化：API Token（建议仅授予该 Zone 的 DNS Edit 权限）
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --domain example.com --ingress nginx --cf-token '<CF_API_Token>' [--cf-account-id '<AccountID>']
+
+# 也支持 Global API Key 方式：--cf-key '<KEY>' --cf-email '<CF登录邮箱>'
+```
+
+更谨慎地避免 Token 进入 shell 历史，可先下载再以环境变量运行（Token 仅保存在本机
+`/root/.acme.sh` 供续期，不会写入 `/opt/ddnsto/.env`、数据目录或发布包）：
+
+```bash
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh -o /tmp/server-install.sh
+sudo CF_Token='<CF_API_Token>' bash /tmp/server-install.sh --domain example.com --ingress nginx
+```
+
+未取得泛域证书时，设备子域 `*.example.com` 仍走 80 全量反代（不会强制跳转到证书名称不匹配的 443），
+主域控制台与 API 正常使用 HTTPS。
+
+#### 手动证书 / 仅 HTTP
+
+```bash
+# 已有证书：参数指定，或放到 /etc/nginx/certs/example.com/{fullchain.pem,key.pem} 后重跑
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --domain example.com --ingress nginx \
   --tls-cert /path/fullchain.pem --tls-key /path/key.pem
+
+# 明确只配置 HTTP(80)，不自动申请证书，也不因缺少证书返回失败
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+  --domain example.com --ingress nginx --tls off
 ```
 
 > 接入模式会记录在 `.env` 的 `DDNSTO_INGRESS`。升级/覆盖安装且未显式传 `--ingress` 时沿用上次模式；
 > 旧版本没有该记录时保守取 `none`，不会抢占或改动既有 nginx，需要收敛反代可显式加 `--ingress nginx`（幂等）。
-> nginx 配置为**全量反代**（控制台也由网关输出），并保留前置 LB 的 `X-Forwarded-Proto`；源站 80 不做强制
-> HTTPS 跳转，避免“边缘 HTTPS + HTTP 回源”形成重定向循环。
+> 覆盖升级时 `--tls auto` **不会主动发起新的外部签发**（仅复用已有证书）；需要在升级/修复时签发请显式 `--tls on`。
+> nginx 配置为**全量反代**（控制台也由网关输出），并保留前置 LB 的 `X-Forwarded-Proto`。证书就绪后
+> **主域/www 的 80 会 301 到 443；泛域在没有泛域证书时不跳转**，避免设备 HTTP 隧道被强跳到名称不匹配的 443。
+> 若前置 LB/CDN 已在边缘终止 HTTPS 并以 HTTP 回源，请使用 `--ingress lb`，不要在源站再开强制跳转，以免重定向循环。
 >
 > **云防火墙/安全组**：阿里云/腾讯云**轻量应用服务器**除机内 firewalld 外，还有一层控制台防火墙，
-> 需在云控制台放行入方向 TCP `80`（配置证书后再放行 `443`）；网关 `8080` 仅需本机 nginx 回源，
-> 无需对公网开放。`443 connection refused` 多为未配置证书/未监听，`8080 timeout` 多为云防火墙未放行。
+> 需在云控制台放行入方向 TCP `80` 与 `443`；网关 `8080` 仅需本机 nginx 回源，
+> 无需对公网开放。`443 connection refused` 多为证书未签发/未监听，`8080 timeout` 多为云防火墙未放行。
+> 小内存机型（如 1GB 以下）安装 nginx 时可能被 OOM Kill，脚本会自动创建 1GB swap（可用 `--swap-mb` 调整或 `--no-swap` 关闭）。
 
 - 二进制模式（默认）：网关 `/opt/ddnsto/gateway`、控制台 `/opt/ddnsto/console`、
   配置 `/opt/ddnsto/.env`（600）、systemd 服务 `ddnsto-gateway`；
@@ -166,8 +214,15 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
   --image 192.168.10.17:15000/ddnsto-gateway:latest
 ```
 
-安装后脚本会做本机 `/api/health` 检查；`nginx` 模式额外校验经 80 端口、带域名 Host 的健康检查，
-`lb/acme/none` 模式分别给出回源、证书或手动反代/安全组要点。
+安装后脚本会重试本机 `/api/health`；`nginx` 模式在证书就绪后经 `https://127.0.0.1`（本机回环忽略证书名）
+带域名 Host 校验，否则经 80 校验。退出码约定：
+
+- `0`：安装与接入层检查通过（或显式 `--tls off` 的纯 HTTP 模式）；
+- `1`：网关本机健康检查失败，或 nginx 安装 / `nginx -t` / 反代健康检查失败；
+- `2`：nginx 与 HTTP 可用，但 HTTPS 证书自动签发失败（对外地址已收敛为 `http://主域`，避免生成不可用的 `wss://`）。
+
+失败时结尾会打印可复制的幂等重跑命令；修好 DNS 解析、80/443 安全组或 Cloudflare 凭据后直接重跑即可，
+程序、`data/` 与 `.env` 均保留。`lb/acme/none` 模式分别输出回源清单、内置证书说明或手动反代/安全组要点。
 
 ## 3. 产物与校验
 
@@ -202,13 +257,19 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
 | agent | `--method` / `-m` | `auto` / `binary` / `docker` |
 | agent | `--image` | Docker 镜像，默认 `jingxiang2.gd.ddnsto.com/ddnsto-agent:latest` |
 | server | `--domain` / `-d` | 主域名，首次必填（可交互补填） |
-| server | `--external-url` / `--api` | 对外 API / Agent 接入基址；缺省按 `--ingress` 与证书推导（nginx 无证书为 `http://主域名`），非法/疑似误粘贴值会回退 |
+| server | `--external-url` / `--api` | 对外 API / Agent 接入基址；自动值按 `--ingress` 与证书状态/签发结果在 `https/http` 间收敛（首装域名 nginx 默认计划 HTTPS，签发失败降级 HTTP 并非零退出）；手动指定值原样保留；非法/疑似误粘贴值会要求重填或回退 |
 | server | `--listen` / `-l` | 监听地址，默认 `0.0.0.0:8080`；仅本机 nginx 反代且 LB 不直连端口时可用 `127.0.0.1:8080` |
 | server | `--ingress` | 外网接入：`nginx`（首装默认）/ `lb` / `acme` / `none`；升级默认沿用 `.env` 的 `DDNSTO_INGRESS`，无记录为 `none`；`--acme` 为快捷方式 |
-| server | `--tls-cert` / `--tls-key` | `nginx` 模式的 PEM 证书与私钥（也可放到 `/etc/nginx/certs/<域名>/`） |
-| server | `--acme-email` | `acme` 模式的 Let's Encrypt 邮箱 |
+| server | `--tls` | 证书策略：`auto`（首装默认，升级不主动新签）/ `on`（强制自动签发）/ `off`（仅 HTTP）/ `manual`；`--https`、`--no-tls` 为快捷方式 |
+| server | `--tls-cert` / `--tls-key` | 手动 PEM 证书与私钥（也可放到 `/etc/nginx/certs/<域名>/`），提供后跳过自动签发 |
+| server | `--cf-token` / `--cf-account-id` | Cloudflare API Token（可选 Account ID），以 DNS-01 签发含 `*.主域` 的证书；等价环境变量 `CF_Token` / `CF_Account_ID` |
+| server | `--cf-key` / `--cf-email` | Cloudflare Global API Key 与账户邮箱（或 `CF_Key` / `CF_Email`），与 Token 二选一 |
+| server | `--acme-email` | 证书通知邮箱（nginx 自动签发与内置 `acme` 模式共用），缺省 `admin@主域名` |
+| server | `--swap-mb` / `--no-swap` | 低内存机自动创建的 swap 大小（默认 1024MB）/ 关闭自动 swap |
 | server | `--password` / `-p` | 初始管理员密码（不传随机生成，仅首次） |
 | server | `--method` / `-m` | `binary` / `docker` |
 
 也可用环境变量：`DDNSTO_SERVER`、`DDNSTO_TOKEN`、`DDNSTO_NAME`、`DDNSTO_AGENT_IMAGE`、
-`DDNSTO_DOWNLOAD_BASE`、`MAIN_DOMAIN`、`EXTERNAL_URL`、`GITHUB_TOKEN` 等。
+`DDNSTO_DOWNLOAD_BASE`、`MAIN_DOMAIN`、`EXTERNAL_URL`、`DDNSTO_INGRESS`、`DDNSTO_TLS`、
+`CF_Token` / `CF_Account_ID`（或 `CF_Key` / `CF_Email`）、`DDNSTO_SWAP_MB`、`DDNSTO_NO_SWAP`、
+`ACME_EMAIL`、`GITHUB_TOKEN` 等。Cloudflare 密钥只用于本机签发与续期，不会写入 `.env` 或发布产物。

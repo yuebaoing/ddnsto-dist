@@ -10,11 +10,15 @@
 #   - 安装网关到 /opt/ddnsto，控制台到 /opt/ddnsto/console
 #   - 首次安装随机生成管理员密码并在结尾只显示一次（bcrypt 落库，非明文存储）
 #   - 写入 600 权限的 /opt/ddnsto/.env，注册 systemd 开机自启并做健康检查
+#   - 低内存机器自动创建 swap，避免安装 nginx / 解压二进制时被 OOM 杀掉
 #   - 按 --ingress 配置外网入口：
-#       nginx（默认首装）: 自动安装 nginx 并反代到网关，监听 80；提供证书则同时监听 443
+#       nginx（默认首装）: 自动安装 nginx；域名模式默认自动申请证书并监听 80/443
+#                         （主域 HTTP-01；提供 Cloudflare Token 时走 DNS-01 泛域证书）
 #       lb              : 前置负载均衡/CDN（火山 ALB、Cloudflare、宝塔等），只输出回源清单
 #       acme            : 网关内置 Let's Encrypt 自动 HTTPS（域名直连、无前置代理）
 #       none            : 不改动接入层，仅运行网关端口
+#   - 证书/nginx/健康检查等关键步骤失败时以非零码退出，并打印可复制的幂等重跑命令；
+#     显式 --tls off 可只配置 HTTP（不自动申请证书，失败也不按 HTTPS 缺失处理）。
 #
 # Docker 模式（镜像需可从目标机拉取；默认内网仓库，公网请用 --image 覆盖）：
 #   curl ... | sudo bash -s -- --method docker --domain example.com \
@@ -39,10 +43,23 @@ ACME_EMAIL="${ACME_EMAIL:-}"
 GITHUB_REPO="${DDNSTO_GITHUB_REPO:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 
+# Cloudflare DNS-01（可选，仅用于泛域证书；不会写入安装目录/.env/发布包，
+# acme.sh 会按其自身约定保存在 /root/.acme.sh 下用于自动续期）。
+CF_Token="${CF_Token:-${CLOUDFLARE_API_TOKEN:-${CF_API_TOKEN:-}}}"
+CF_Account_ID="${CF_Account_ID:-${CF_ACCOUNT_ID:-}}"
+CF_Key="${CF_Key:-${CF_API_KEY:-${CLOUDFLARE_API_KEY:-}}}"
+CF_Email="${CF_Email:-${CF_EMAIL:-${CLOUDFLARE_EMAIL:-}}}"
+
 # 外网接入模式：auto | nginx | lb | acme | none
 INGRESS="${DDNSTO_INGRESS:-auto}"
 TLS_CERT="${TLS_CERT:-}"           # nginx 已有证书 fullchain 路径（可选）
 TLS_KEY="${TLS_KEY:-}"             # nginx 已有证书私钥路径（可选）
+# 自动证书策略：auto(域名+nginx 首装/修复时尝试) | on(强制尝试) | off(仅 HTTP) | manual(仅用 --tls-cert)
+TLS_MODE="${DDNSTO_TLS:-auto}"
+SWAP_MB="${DDNSTO_SWAP_MB:-1024}"  # 低内存机自动创建的 swap 大小（MB）
+NO_SWAP="${DDNSTO_NO_SWAP:-0}"
+ACME_WEBROOT="${DDNSTO_ACME_WEBROOT:-/var/www/acme}"
+ACME_HOME="${ACME_HOME:-/root/.acme.sh}"
 
 OPT_DIR="/opt/ddnsto"
 DATA_DIR="${OPT_DIR}/data"
@@ -51,6 +68,11 @@ ENV_FILE="${OPT_DIR}/.env"
 UNIT_FILE="/etc/systemd/system/ddnsto-gateway.service"
 DOCKER_COMPOSE="${OPT_DIR}/docker-compose.yaml"
 NGINX_CONF="/etc/nginx/conf.d/ddnsto.conf"
+
+# 对外地址是否由安装器按证书状态自动推导（区别于用户显式输入/命令行指定）。
+URL_AUTO=0
+# 网关本机健康检查是否通过（结尾据此决定退出码）。
+GATEWAY_RC=0
 
 c_blue='\033[1;34m'; c_green='\033[1;32m'; c_yellow='\033[1;33m'; c_red='\033[1;31m'; c_off='\033[0m'
 log()  { printf "${c_blue}[gateway]${c_off} %s\n" "$*"; }
@@ -82,9 +104,17 @@ usage() {
       --ingress <mode>      外网接入：nginx(默认首装) | lb(前置负载均衡/CDN) | acme(内置HTTPS) | none
                             选择会记录到 .env(DDNSTO_INGRESS)，后续升级/覆盖安装默认沿用
       --acme                等价 --ingress acme
-      --acme-email <mail>   内置 ACME 邮箱（--ingress acme 时建议提供）
+      --acme-email <mail>   证书到期通知邮箱（nginx 自动签发与内置 ACME 均使用；默认 admin@主域）
+      --tls <mode>          nginx 证书策略：auto(默认) | on(强制自动签发) | off(仅HTTP) | manual
+      --https               等价 --tls on
+      --no-tls              等价 --tls off：不自动申请证书，仅配置 HTTP(80)
+      --cf-token <token>    Cloudflare API Token（DNS-01 签发泛域 *.主域，可选；也可用 CF_Token 环境变量）
+      --cf-account-id <id>  Cloudflare Account ID（Token 方式可选；也可用 CF_Account_ID）
+      --cf-key <key>        Cloudflare Global API Key（与 --cf-email 配对；也可用 CF_Key）
+      --cf-email <mail>     Cloudflare 账户邮箱（Global Key 方式；也可用 CF_Email）
       --tls-cert <path>     nginx HTTPS 证书 fullchain.pem（可选，需与 --tls-key 同时提供）
       --tls-key <path>      nginx HTTPS 证书私钥 key.pem
+      --swap-mb <MB>        低内存机自动 swap 大小，默认 1024；--no-swap 可关闭
   -h, --help                显示帮助
 EOF
 }
@@ -103,8 +133,17 @@ while [ $# -gt 0 ]; do
     --ingress) INGRESS="$2"; shift 2 ;;
     --acme) INGRESS="acme"; shift ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
+    --tls) TLS_MODE="$2"; shift 2 ;;
+    --https) TLS_MODE="on"; shift ;;
+    --no-tls) TLS_MODE="off"; shift ;;
+    --cf-token) CF_Token="$2"; shift 2 ;;
+    --cf-account-id) CF_Account_ID="$2"; shift 2 ;;
+    --cf-key) CF_Key="$2"; shift 2 ;;
+    --cf-email) CF_Email="$2"; shift 2 ;;
     --tls-cert) TLS_CERT="$2"; shift 2 ;;
     --tls-key) TLS_KEY="$2"; shift 2 ;;
+    --swap-mb) SWAP_MB="$2"; shift 2 ;;
+    --no-swap) NO_SWAP=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --domain=*) DOMAIN="${1#*=}"; shift ;;
     --external-url=*|--api=*) EXTERNAL_URL="${1#*=}"; shift ;;
@@ -116,8 +155,14 @@ while [ $# -gt 0 ]; do
     --version=*) VERSION="${1#*=}"; shift ;;
     --ingress=*) INGRESS="${1#*=}"; shift ;;
     --acme-email=*) ACME_EMAIL="${1#*=}"; shift ;;
+    --tls=*) TLS_MODE="${1#*=}"; shift ;;
+    --cf-token=*) CF_Token="${1#*=}"; shift ;;
+    --cf-account-id=*) CF_Account_ID="${1#*=}"; shift ;;
+    --cf-key=*) CF_Key="${1#*=}"; shift ;;
+    --cf-email=*) CF_Email="${1#*=}"; shift ;;
     --tls-cert=*) TLS_CERT="${1#*=}"; shift ;;
     --tls-key=*) TLS_KEY="${1#*=}"; shift ;;
+    --swap-mb=*) SWAP_MB="${1#*=}"; shift ;;
     *) die "未知参数: $1（用 -h 查看帮助）" ;;
   esac
 done
@@ -250,7 +295,35 @@ tls_material_ready() {
     [ -f "/etc/nginx/certs/${DOMAIN}/key.pem" ]
 }
 
-# 按“接入模式 + 证书是否就绪”推导默认对外基址，避免在只有 80 时打印 https 地址。
+is_fqdn_domain() {
+  ! is_ipv4 "$DOMAIN" && [[ "$DOMAIN" == *.* ]]
+}
+
+# nginx 模式下是否由安装器自动申请证书（证书已存在/手动指定/显式关闭时不自动签发）。
+tls_auto_enabled() {
+  is_fqdn_domain || return 1
+  [ "$INGRESS" = "nginx" ] || return 1
+  case "$TLS_MODE" in
+    on) ;;
+    auto)
+      # 首装默认自动签发；覆盖升级不主动发起新的外部签发，需要时显式 --tls on。
+      [ "$UPGRADE" = "1" ] && return 1
+      ;;
+    *) return 1 ;;
+  esac
+  if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; then return 1; fi
+  return 0
+}
+
+# 最终入口是否按 HTTPS 规划：已有证书 / 将自动签发 / 网关内置 ACME / 边缘 TLS。
+planned_tls() {
+  tls_material_ready && return 0
+  [ "$INGRESS" = "acme" ] && return 0
+  [ "$INGRESS" = "nginx" ] && tls_auto_enabled && return 0
+  return 1
+}
+
+# 按“接入模式 + 证书是否就绪/是否计划签发”推导默认对外基址。
 default_external_url() {
   if is_ipv4 "$DOMAIN"; then
     if [ "$INGRESS" = "nginx" ]; then
@@ -262,7 +335,11 @@ default_external_url() {
   fi
   case "$INGRESS" in
     nginx)
-      if tls_material_ready; then printf 'https://%s' "$DOMAIN"; else printf 'http://%s' "$DOMAIN"; fi
+      if tls_material_ready || tls_auto_enabled; then
+        printf 'https://%s' "$DOMAIN"
+      else
+        printf 'http://%s' "$DOMAIN"
+      fi
       ;;
     acme|lb|none)
       # acme 本机终止 TLS；lb 在边缘终止 TLS；none 由用户自行配置入口与证书。
@@ -302,7 +379,7 @@ prompt_domain() {
   fi
 }
 
-# 首次安装询问对外 API/Agent 地址；默认值在接入模式确定后按实际协议推导。
+# 首次安装询问对外 API/Agent 地址；默认值在接入模式/TLS 计划确定后按实际协议推导。
 prompt_external_url() {
   [ "$UPGRADE" = "1" ] && return 0
 
@@ -312,12 +389,14 @@ prompt_external_url() {
   if [ -n "$EXTERNAL_URL" ]; then
     EXTERNAL_URL="$(normalize_http_base "$EXTERNAL_URL")"
     if external_url_acceptable "$EXTERNAL_URL"; then
+      URL_AUTO=0
       return 0
     fi
     warn "对外地址格式无效，或与公网主域不匹配（疑似误粘贴的令牌/短主机名）：${EXTERNAL_URL}"
     if ! tty_available; then
       warn "非交互安装回退为自动地址：${def}"
       EXTERNAL_URL="$def"
+      URL_AUTO=1
       return 0
     fi
     EXTERNAL_URL=""
@@ -327,26 +406,149 @@ prompt_external_url() {
     while [ -z "$EXTERNAL_URL" ]; do
       printf "对外 API / Agent 接入地址（回车用 %s；前置 CDN/LB 或内网直连可改成对应地址）: " "$def" > /dev/tty
       read -r input < /dev/tty || true
-      candidate="$(normalize_http_base "${input:-$def}")"
+      if [ -z "${input//[[:space:]]/}" ]; then
+        candidate="$def"; URL_AUTO=1
+      else
+        candidate="$(normalize_http_base "$input")"; URL_AUTO=0
+      fi
       if external_url_acceptable "$candidate"; then
         EXTERNAL_URL="$candidate"
       else
         warn "该地址不能作为公网入口（需 http(s)://完整域名或 IP[:端口]）：${candidate}"
+        EXTERNAL_URL=""
       fi
     done
   else
     EXTERNAL_URL="$def"
+    URL_AUTO=1
   fi
 }
 
-# 顺序：先确定主域，再选接入层（决定默认协议/端口），最后确认对外地址。
+# nginx + 公网域名首装时，询问是否自动 HTTPS，以及可选的 Cloudflare DNS-01 凭据。
+prompt_tls_options() {
+  [ "$UPGRADE" = "1" ] && return 0
+  [ "$INGRESS" = "nginx" ] || return 0
+  is_fqdn_domain || return 0
+  [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] && return 0
+  case "$TLS_MODE" in auto|on) ;; *) return 0 ;; esac
+
+  ACME_EMAIL="${ACME_EMAIL:-admin@${DOMAIN}}"
+
+  # 非交互：auto 直接尝试 HTTP-01；Cloudflare 凭据只来自环境变量/参数，不阻塞安装。
+  if ! tty_available; then
+    return 0
+  fi
+
+  local ans mail token
+  printf "\n是否由安装器自动申请并配置 HTTPS 证书？Y/n [Y]: " > /dev/tty
+  read -r ans < /dev/tty || true
+  case "${ans:-Y}" in
+    n|N|no|NO) TLS_MODE="off"; return 0 ;;
+    *) TLS_MODE="on" ;;
+  esac
+
+  printf "证书到期/异常通知邮箱（回车用 %s）: " "$ACME_EMAIL" > /dev/tty
+  read -r mail < /dev/tty || true
+  if [ -n "${mail//[[:space:]]/}" ]; then
+    ACME_EMAIL="$(printf '%s' "$mail" | tr -d '[:space:]')"
+  fi
+
+  if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
+    cat > /dev/tty <<'EOF'
+
+可选：提供 Cloudflare API Token（DNS-01）以签发泛域证书 *.主域。
+  - 直接回车：只申请主域证书（主域 + www），设备泛域子域仍可经 HTTP 反代访问。
+  - Token 仅保存在本机 /root/.acme.sh 供自动续期，不会写入安装目录、.env 或发布包。
+EOF
+    printf "Cloudflare API Token（可留空，输入不回显）: " > /dev/tty
+    read -rs token < /dev/tty || true
+    printf '\n' > /dev/tty
+    CF_Token="$(printf '%s' "$token" | tr -d '[:space:]')"
+  fi
+}
+
+# 低内存机自动补 swap，避免 dnf 安装 nginx / 解压二进制时被 OOM 杀掉；任何失败只告警。
+ensure_swap() {
+  [ "${NO_SWAP:-0}" = "1" ] && return 0
+  [ "$(id -u)" = "0" ] || return 0
+
+  local mem_mb swap_mb avail_mb swapfile="/var/swap.ddnsto"
+  mem_mb="$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+  swap_mb="$(free -m 2>/dev/null | awk '/^Swap:/{print $2}')"
+  swap_mb="${swap_mb:-0}"
+
+  if [ "$swap_mb" -ge 512 ] || [ "$mem_mb" -ge 1500 ]; then
+    return 0
+  fi
+
+  avail_mb="$(df -Pm /var 2>/dev/null | awk 'NR==2{print $4}')"
+  avail_mb="${avail_mb:-0}"
+  if [ "$avail_mb" -lt $((SWAP_MB + 512)) ]; then
+    warn "磁盘剩余 ${avail_mb}MB，不足以安全创建 ${SWAP_MB}MB swap，跳过。"
+    return 0
+  fi
+
+  if swapon --show 2>/dev/null | grep -q "$swapfile"; then
+    return 0
+  fi
+
+  if [ ! -f "$swapfile" ]; then
+    log "内存较小（${mem_mb}MB，swap ${swap_mb}MB），创建 ${SWAP_MB}MB swap ..."
+    if ! dd if=/dev/zero of="$swapfile" bs=1M count="$SWAP_MB" status=none; then
+      rm -f "$swapfile" 2>/dev/null || true
+      warn "swap 文件创建失败，继续安装；若 nginx 安装被 Killed，请手动加 swap 后重跑。"
+      return 0
+    fi
+    chmod 600 "$swapfile"
+    if ! mkswap "$swapfile" >/dev/null 2>&1; then
+      rm -f "$swapfile" 2>/dev/null || true
+      warn "mkswap 失败，跳过 swap。"
+      return 0
+    fi
+  fi
+
+  if swapon "$swapfile" 2>/dev/null; then
+    if ! grep -qE "^${swapfile}[[:space:]]" /etc/fstab 2>/dev/null; then
+      echo "${swapfile} none swap sw 0 0" >> /etc/fstab
+    fi
+    ok "已启用 ${SWAP_MB}MB swap（${swapfile}，并写入 /etc/fstab）。"
+  else
+    warn "swapon 失败，继续安装；若 nginx 安装被 Killed，请手动加 swap 后重跑。"
+  fi
+  return 0
+}
+
+# 证书状态最终确定后，把自动推导的 EXTERNAL_URL 同步回 .env（网关实际以 /api/settings 为准）。
+persist_external_url() {
+  [ -f "$ENV_FILE" ] || return 0
+  if grep -q '^EXTERNAL_URL=' "$ENV_FILE"; then
+    sed -i "s|^EXTERNAL_URL=.*|EXTERNAL_URL=${EXTERNAL_URL}|" "$ENV_FILE"
+  else
+    echo "EXTERNAL_URL=${EXTERNAL_URL}" >> "$ENV_FILE"
+  fi
+}
+
+# 顺序：主域 -> 接入层 -> 证书策略 -> 对外地址（默认协议依赖证书计划）。
 prompt_domain
 choose_ingress
+prompt_tls_options
 prompt_external_url
 
 case "$INGRESS" in
   nginx|lb|acme|none) ;;
   *) die "无效 --ingress: $INGRESS（可选 nginx|lb|acme|none）" ;;
+esac
+
+case "$TLS_MODE" in
+  auto|on|off|manual) ;;
+  *) die "无效 --tls: $TLS_MODE（可选 auto|on|off|manual）" ;;
+esac
+
+if [ -n "$CF_Key" ] && [ -z "$CF_Email" ]; then
+  die "使用 Cloudflare Global API Key（--cf-key/CF_Key）时必须同时提供 --cf-email/CF_Email。"
+fi
+case "$SWAP_MB" in
+  ''|*[!0-9]*) SWAP_MB=1024 ;;
 esac
 
 # 内置 ACME 仅在 acme 模式开启；nginx 终止 TLS 或前置 LB 终止时网关自身保持 HTTP。
@@ -355,6 +557,9 @@ WANT_ACME_TLS=false
 
 [ -n "$DOMAIN" ] || die "首次安装必须提供 --domain <主域名>（或服务器 IP）。"
 valid_host_label "$DOMAIN" || die "域名/IP 含非法字符: $DOMAIN"
+
+# 低内存机在任何包安装/解压前先补 swap。
+ensure_swap
 
 gen_password() {
   if command -v openssl >/dev/null 2>&1; then
@@ -508,6 +713,7 @@ EOF
   if curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
     ok "健康检查通过（127.0.0.1:${port}/api/health）。"
   else
+    GATEWAY_RC=1
     warn "健康检查未通过，请看日志：journalctl -u ddnsto-gateway -n 80 --no-pager"
     systemctl status ddnsto-gateway --no-pager -l || true
   fi
@@ -572,6 +778,7 @@ EOF
   if curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
     ok "容器已启动且健康检查通过。"
   else
+    GATEWAY_RC=1
     warn "健康检查未通过：cd $OPT_DIR && docker compose logs --tail=80"
   fi
 }
@@ -632,14 +839,15 @@ nginx_server_names() {
   fi
 }
 
+cert_dir() { printf '/etc/nginx/certs/%s' "$DOMAIN"; }
+
 ensure_nginx_cert() {
   # 命令行显式证书优先；否则使用约定目录 /etc/nginx/certs/<domain>/。
   if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] && [ -f "$TLS_CERT" ] && [ -f "$TLS_KEY" ]; then
     return 0
   fi
-  local d dir
-  d="$DOMAIN"
-  dir="/etc/nginx/certs/${d}"
+  local dir
+  dir="$(cert_dir)"
   if [ -f "${dir}/fullchain.pem" ] && [ -f "${dir}/key.pem" ]; then
     TLS_CERT="${dir}/fullchain.pem"
     TLS_KEY="${dir}/key.pem"
@@ -649,27 +857,160 @@ ensure_nginx_cert() {
   return 1
 }
 
-render_nginx_conf() {
-  local port names
-  port="$(port_of_listen)"
-  names="$(nginx_server_names)"
-  ensure_nginx_cert || true
+# 证书 SAN 是否覆盖泛域 *.domain（决定能否给设备子域开 443）。
+cert_covers_wildcard() {
+  local crt="$1"
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null \
+    | grep -qi "\*\.\(${DOMAIN}\)\([^A-Za-z0-9._-]\|$\)"
+}
 
-  # 所有 nginx 变量（$host 等）都放在引号 heredoc 中避免被 shell 展开；
-  # 仅替换 __PORT__/__NAMES__/__CERT__/__KEY__ 占位符。
+ensure_acme_sh() {
+  local acme="${ACME_HOME}/acme.sh"
+  if [ -x "$acme" ]; then
+    printf '%s' "$acme"; return 0
+  fi
+  command -v curl >/dev/null 2>&1 || return 1
+  log "安装 acme.sh（Let's Encrypt 客户端）..."
+  ACME_EMAIL="${ACME_EMAIL:-admin@${DOMAIN}}"
+  if curl -fsSL https://get.acme.sh | sh -s email="$ACME_EMAIL" >/tmp/ddnsto-acme-install.log 2>&1; then
+    [ -x "$acme" ] && { printf '%s' "$acme"; return 0; }
+  fi
+  cat /tmp/ddnsto-acme-install.log >&2 2>/dev/null || true
+  return 1
+}
+
+# 申请并安装证书到约定目录。成功返回 0 并设置 TLS_CERT/TLS_KEY；失败返回 1。
+# 有 Cloudflare 凭据：DNS-01，一张证书覆盖 主域/www/泛域；否则 HTTP-01 仅主域(+www)。
+issue_and_install_cert() {
+  is_fqdn_domain || return 1
+  local acme cdir logf rc=0 use_cf=0
+  acme="$(ensure_acme_sh)" || return 1
+  cdir="$(cert_dir)"
+  mkdir -p "$cdir"
+  ACME_EMAIL="${ACME_EMAIL:-admin@${DOMAIN}}"
+  logf="/tmp/ddnsto-acme-issue-${DOMAIN}.log"
+
+  if [ -n "$CF_Token" ] || [ -n "$CF_Key" ]; then use_cf=1; fi
+
+  # 目标目录已有证书：默认直接复用；仅当显式提供 CF 凭据且现有证书不含泛域时升级。
+  if [ -f "$cdir/fullchain.pem" ] && [ -f "$cdir/key.pem" ]; then
+    if [ "$use_cf" != "1" ] || cert_covers_wildcard "$cdir/fullchain.pem"; then
+      TLS_CERT="$cdir/fullchain.pem"; TLS_KEY="$cdir/key.pem"
+      return 0
+    fi
+  fi
+
+  "$acme" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+  "$acme" --register-account -m "$ACME_EMAIL" >/dev/null 2>&1 || true
+
+  if [ "$use_cf" = "1" ]; then
+    log "通过 Cloudflare DNS-01 申请证书（${DOMAIN} / www / *.${DOMAIN}）..."
+    (
+      if [ -n "$CF_Token" ]; then
+        export CF_Token
+        [ -n "$CF_Account_ID" ] && export CF_Account_ID
+      else
+        export CF_Key="$CF_Key"
+        export CF_Email="$CF_Email"
+      fi
+      "$acme" --issue --dns dns_cf --ecc \
+        -d "$DOMAIN" -d "www.${DOMAIN}" -d "*.${DOMAIN}"
+    ) >"$logf" 2>&1 || rc=$?
+  else
+    log "通过 HTTP-01 申请主域证书（${DOMAIN}、www.${DOMAIN}）..."
+    "$acme" --issue --ecc --webroot "$ACME_WEBROOT" \
+      -d "$DOMAIN" -d "www.${DOMAIN}" >"$logf" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      warn "包含 www.${DOMAIN} 的签发未成功，回退仅签主域 ${DOMAIN}（详见 $logf）..."
+      rc=0
+      "$acme" --issue --ecc --webroot "$ACME_WEBROOT" \
+        -d "$DOMAIN" >>"$logf" 2>&1 || rc=$?
+    fi
+  fi
+
+  if [ "$rc" -ne 0 ]; then
+    warn "证书签发失败（acme.sh 退出码 $rc），日志末尾："
+    tail -n 25 "$logf" >&2 2>/dev/null || true
+    return 1
+  fi
+
+  log "安装证书到 $cdir ..."
+  if ! "$acme" --install-cert --ecc -d "$DOMAIN" \
+      --key-file "$cdir/key.pem" \
+      --fullchain-file "$cdir/fullchain.pem" \
+      --reloadcmd "nginx -t >/dev/null 2>&1 && systemctl reload nginx" >>"$logf" 2>&1; then
+    warn "证书安装失败，日志末尾："
+    tail -n 25 "$logf" >&2 2>/dev/null || true
+    return 1
+  fi
+
+  [ -f "$cdir/fullchain.pem" ] && [ -f "$cdir/key.pem" ] || return 1
+  chmod 600 "$cdir/key.pem" 2>/dev/null || true
+  TLS_CERT="$cdir/fullchain.pem"
+  TLS_KEY="$cdir/key.pem"
+  if cert_covers_wildcard "$TLS_CERT"; then
+    ok "泛域证书就绪：${DOMAIN} / www.${DOMAIN} / *.${DOMAIN}"
+  else
+    ok "主域证书就绪：${DOMAIN}（含 www，若其解析有效）"
+  fi
+  return 0
+}
+
+# 公共反代指令（含 location /）。nginx 的 $变量在引号 heredoc 中原样保留，
+# __PORT__ 由 render_nginx_conf 末尾统一 sed 替换。
+emit_nginx_proxy_location() {
+  cat <<'NGINX_PROXY'
+    client_max_body_size 100m;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $ddnsto_xfp;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        $ddnsto_upgrade_conn;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+
+    location / {
+        proxy_pass http://ddnsto_gateway;
+    }
+NGINX_PROXY
+}
+
+# ACME HTTP-01 校验目录（webroot 方式）。
+emit_nginx_acme_location() {
+  cat <<'NGINX_ACME'
+    location ^~ /.well-known/acme-challenge/ {
+        root __WEBROOT__;
+        default_type "text/plain";
+    }
+NGINX_ACME
+}
+
+render_nginx_conf() {
+  local port domain webroot cert key wildcard=0
+  port="$(port_of_listen)"
+  domain="$DOMAIN"
+  webroot="$ACME_WEBROOT"
+  ensure_nginx_cert || true
+  cert="$TLS_CERT"; key="$TLS_KEY"
+  if [ -n "$cert" ] && cert_covers_wildcard "$cert"; then wildcard=1; fi
+
   {
     cat <<'NGINX_HEADER'
 # 由 ddnsto server-install.sh 自动生成，可按需修改后 nginx -t && systemctl reload nginx。
 # 链路: 客户端/前置LB -> 本机 nginx(:80/:443) -> 网关 127.0.0.1:__PORT__
-# 网关已统一托管控制台静态页、/api、/ws 与泛域隧道，这里全量透传，不单独 root 静态目录。
+# 网关统一托管控制台静态页、/api、/ws 与泛域隧道，这里全量透传，不单独 root 静态目录。
 
 map $http_upgrade $ddnsto_upgrade_conn {
     default upgrade;
     ''      close;
 }
 
-# 前置 LB/CDN 可能已写入 X-Forwarded-Proto；存在则保留（边缘 HTTPS、回源 HTTP 时尤其重要），
-# 否则回退为本层协议，避免回源 80 时网关误判为 http。
+# 前置 LB/CDN 可能已写入 X-Forwarded-Proto；存在则保留，否则回退为本层协议。
 map $http_x_forwarded_proto $ddnsto_xfp {
     default $http_x_forwarded_proto;
     ''      $scheme;
@@ -681,82 +1022,144 @@ upstream ddnsto_gateway {
 }
 NGINX_HEADER
 
-    cat <<'NGINX_HTTP'
-
+    if is_ipv4 "$domain"; then
+      echo
+      cat <<'NGINX_IP80'
 server {
     listen 80;
-    server_name __NAMES__;
-
-    client_max_body_size 100m;
-
-    proxy_http_version 1.1;
-    proxy_set_header Host              $host;
-    proxy_set_header X-Real-IP         $remote_addr;
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $ddnsto_xfp;
-    proxy_set_header Upgrade           $http_upgrade;
-    proxy_set_header Connection        $ddnsto_upgrade_conn;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    proxy_buffering off;
-
-    location / {
-        proxy_pass http://ddnsto_gateway;
-    }
-}
-NGINX_HTTP
-
-    if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; then
-      cat <<'NGINX_HTTPS'
-
+    server_name __DOMAIN__;
+NGINX_IP80
+      emit_nginx_proxy_location
+      echo "}"
+      if [ -n "$cert" ] && [ -n "$key" ]; then
+        echo
+        cat <<'NGINX_IP443'
 server {
     listen 443 ssl http2;
-    server_name __NAMES__;
+    server_name __DOMAIN__;
 
     ssl_certificate     __CERT__;
     ssl_certificate_key __KEY__;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_session_cache   shared:DDNSTOSSL:10m;
+NGINX_IP443
+        emit_nginx_proxy_location
+        echo "}"
+      fi
+    else
+      # ---------- 主域 / www ----------
+      echo
+      if [ -n "$cert" ] && [ -n "$key" ]; then
+        cat <<'NGINX_ROOT80_REDIR'
+server {
+    listen 80;
+    server_name __DOMAIN__ www.__DOMAIN__;
 
-    client_max_body_size 100m;
-
-    proxy_http_version 1.1;
-    proxy_set_header Host              $host;
-    proxy_set_header X-Real-IP         $remote_addr;
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $ddnsto_xfp;
-    proxy_set_header Upgrade           $http_upgrade;
-    proxy_set_header Connection        $ddnsto_upgrade_conn;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    proxy_buffering off;
+NGINX_ROOT80_REDIR
+        emit_nginx_acme_location
+        cat <<'NGINX_REDIR_LOC'
 
     location / {
-        proxy_pass http://ddnsto_gateway;
+        return 301 https://$host$request_uri;
     }
 }
-NGINX_HTTPS
+NGINX_REDIR_LOC
+
+        echo
+        cat <<'NGINX_ROOT443'
+server {
+    listen 443 ssl http2;
+    server_name __DOMAIN__ www.__DOMAIN__;
+
+    ssl_certificate     __CERT__;
+    ssl_certificate_key __KEY__;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:DDNSTOSSL:10m;
+NGINX_ROOT443
+        emit_nginx_proxy_location
+        echo "}"
+      else
+        # 证书未就绪：80 直接反代并保留 ACME 目录，保证签发期与安装期健康检查可用。
+        cat <<'NGINX_ROOT80_PROXY'
+server {
+    listen 80;
+    server_name __DOMAIN__ www.__DOMAIN__;
+
+NGINX_ROOT80_PROXY
+        emit_nginx_acme_location
+        emit_nginx_proxy_location
+        echo "}"
+      fi
+
+      # ---------- 设备泛域 *.domain ----------
+      if [ "$wildcard" = "1" ]; then
+        echo
+        cat <<'NGINX_WC80_REDIR'
+server {
+    listen 80;
+    server_name *.__DOMAIN__;
+
+NGINX_WC80_REDIR
+        emit_nginx_acme_location
+        cat <<'NGINX_REDIR_LOC2'
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+NGINX_REDIR_LOC2
+
+        echo
+        cat <<'NGINX_WC443'
+server {
+    listen 443 ssl http2;
+    server_name *.__DOMAIN__;
+
+    ssl_certificate     __CERT__;
+    ssl_certificate_key __KEY__;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:DDNSTOSSL:10m;
+NGINX_WC443
+        emit_nginx_proxy_location
+        echo "}"
+      else
+        # 无泛域证书：设备子域继续 HTTP 全量反代，不强制跳转到名称不匹配的 443。
+        echo
+        cat <<'NGINX_WC80_PROXY'
+server {
+    listen 80;
+    server_name *.__DOMAIN__;
+
+NGINX_WC80_PROXY
+        emit_nginx_acme_location
+        emit_nginx_proxy_location
+        echo "}"
+      fi
     fi
   } | sed \
       -e "s@__PORT__@${port}@g" \
-      -e "s@__NAMES__@${names}@g" \
-      -e "s@__CERT__@${TLS_CERT}@g" \
-      -e "s@__KEY__@${TLS_KEY}@g" \
+      -e "s@__DOMAIN__@${domain}@g" \
+      -e "s@__WEBROOT__@${webroot}@g" \
+      -e "s@__CERT__@${cert}@g" \
+      -e "s@__KEY__@${key}@g" \
     > "$NGINX_CONF"
 }
 
+# 返回码：0=nginx 可用（TLS 就绪或显式仅 HTTP）；2=HTTP 可用但自动证书失败；1=nginx 安装/配置/健康失败。
 configure_nginx() {
-  local port
+  local port tls_rc=0 scheme="http" hc=0 i
   port="$(port_of_listen)"
 
   if ! command -v nginx >/dev/null 2>&1; then
-    log "未检测到 nginx，尝试通过系统包管理器安装..."
+    log "未检测到 nginx，通过系统包管理器安装（低内存机已先启用 swap）..."
     if command -v dnf >/dev/null 2>&1; then
-      dnf install -y nginx || { warn "nginx 安装失败（dnf）。可手动安装后重跑：--ingress nginx"; return 1; }
+      dnf install -y nginx || { sleep 3; dnf install -y nginx; } \
+        || { warn "nginx 安装失败（dnf）。可手动安装后幂等重跑：--ingress nginx"; return 1; }
     elif command -v yum >/dev/null 2>&1; then
       yum install -y nginx || { warn "nginx 安装失败（yum）。可手动安装后重跑：--ingress nginx"; return 1; }
     elif command -v apt-get >/dev/null 2>&1; then
-      apt-get update -y && apt-get install -y nginx || { warn "nginx 安装失败（apt）。可手动安装后重跑：--ingress nginx"; return 1; }
+      apt-get update -y && apt-get install -y nginx \
+        || { warn "nginx 安装失败（apt）。可手动安装后重跑：--ingress nginx"; return 1; }
     else
       warn "未找到 dnf/yum/apt-get，请手动安装 nginx 后参考 ${OPT_DIR}/nginx-ddnsto.conf.example。"
       return 1
@@ -769,44 +1172,95 @@ configure_nginx() {
     return 1
   fi
 
-  mkdir -p /etc/nginx/conf.d
-  if [ -f "$NGINX_CONF" ]; then
-    cp -a "$NGINX_CONF" "${NGINX_CONF}.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
-  fi
-  render_nginx_conf
+  mkdir -p /etc/nginx/conf.d "${ACME_WEBROOT}/.well-known/acme-challenge"
 
-  # RHEL 系 SELinux 默认禁止 nginx 回源本机端口，需打开开关，否则会 502。
-  if command -v getenforce >/dev/null 2>&1 && command -v setsebool >/dev/null 2>&1; then
-    if getenforce 2>/dev/null | grep -qi enforcing; then
-      setsebool -P httpd_can_network_connect 1 2>/dev/null || warn "setsebool httpd_can_network_connect 未成功，若 nginx 502 请手动执行：setsebool -P httpd_can_network_connect 1"
+  # RHEL 系 SELinux：允许 nginx 读 ACME webroot、回源本机端口，否则会 403/502。
+  if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+    chcon -R -t httpd_sys_content_t "$ACME_WEBROOT" 2>/dev/null || true
+    if command -v setsebool >/dev/null 2>&1; then
+      setsebool -P httpd_can_network_connect 1 2>/dev/null \
+        || warn "setsebool httpd_can_network_connect 未成功，若 nginx 502 请手动执行：setsebool -P httpd_can_network_connect 1"
     fi
   fi
 
-  if ! nginx -t 2>&1; then
-    warn "nginx -t 校验失败，未重载。请检查 ${NGINX_CONF} 与证书路径后手动 nginx -t && systemctl restart nginx。"
-    return 1
+  if [ -f "$NGINX_CONF" ]; then
+    cp -a "$NGINX_CONF" "${NGINX_CONF}.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
   fi
 
+  # 第一次渲染：无证书时为 80 反代 + ACME 校验目录，先让 80 可用以完成 HTTP-01。
+  render_nginx_conf || { warn "nginx 配置渲染失败：$NGINX_CONF"; return 1; }
+  if ! nginx -t; then
+    warn "nginx -t 校验失败，未重载。请检查 ${NGINX_CONF} 与证书路径。"
+    return 1
+  fi
   systemctl enable nginx >/dev/null 2>&1 || true
   systemctl restart nginx || systemctl reload nginx || true
   sleep 1
 
-  if curl -fsS --max-time 8 -H "Host: ${DOMAIN}" "http://127.0.0.1/api/health" >/dev/null 2>&1; then
-    ok "本机 nginx 已反代 80 -> 127.0.0.1:${port}，并通过 Host=${DOMAIN} 健康检查。"
-  else
-    warn "nginx 已配置，但本机经 80 的健康检查未通过；排查：nginx -t、systemctl status nginx、tail -n 50 /var/log/nginx/error.log"
+  # 自动签发证书（已有证书则复用；显式给 CF 凭据且现证书非泛域时升级为 DNS-01）。
+  if ! ensure_nginx_cert; then
+    if tls_auto_enabled; then
+      if issue_and_install_cert; then
+        render_nginx_conf || return 1
+        if nginx -t; then
+          systemctl reload nginx || systemctl restart nginx || true
+          sleep 1
+        else
+          tls_rc=1
+          warn "证书已签发，但最终 nginx 配置校验未通过；80 兜底服务仍在运行，请检查 $NGINX_CONF。"
+        fi
+      else
+        tls_rc=1
+        warn "HTTPS 自动签发未完成，nginx 暂以 HTTP(80) 反代兜底；DNS/安全组修好后可幂等重跑。"
+      fi
+    fi
+  elif [ -n "$CF_Token" ] || [ -n "$CF_Key" ]; then
+    if issue_and_install_cert; then
+      render_nginx_conf || return 1
+      if nginx -t; then
+        systemctl reload nginx || systemctl restart nginx || true
+        sleep 1
+      else
+        tls_rc=1
+      fi
+    else
+      tls_rc=1
+    fi
+  fi
+
+  # 本机健康检查（证书就绪走 https 回环 -k；否则走 http），带少量重试等待网关启动。
+  ensure_nginx_cert && scheme="https"
+  for i in 1 2 3 4 5; do
+    if [ "$scheme" = "https" ]; then
+      curl -kfsS --max-time 8 -H "Host: ${DOMAIN}" "https://127.0.0.1/api/health" >/dev/null 2>&1 && { hc=1; break; }
+    else
+      curl -fsS --max-time 8 -H "Host: ${DOMAIN}" "http://127.0.0.1/api/health" >/dev/null 2>&1 && { hc=1; break; }
+    fi
+    sleep 2
+  done
+
+  if [ "$hc" != "1" ]; then
+    warn "nginx 本机健康检查未通过（${scheme}）。排查：nginx -t、systemctl status nginx、tail -n 50 /var/log/nginx/error.log"
     return 1
+  fi
+
+  if [ "$scheme" = "https" ]; then
+    ok "nginx 已监听 80/443 并反代到 127.0.0.1:${port}，HTTPS 健康检查通过（Host=${DOMAIN}）。"
+  else
+    ok "nginx 已监听 80 并反代到 127.0.0.1:${port}，HTTP 健康检查通过（Host=${DOMAIN}）。"
   fi
 
   if systemctl is-active --quiet firewalld; then
     firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
-    if ensure_nginx_cert; then firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true; fi
+    if ensure_nginx_cert; then
+      firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
+    fi
     firewall-cmd --reload >/dev/null 2>&1 || true
-    ok "firewalld 已放行 http(s)。云安全组仍需在云控制台放行 80/443。"
+    ok "firewalld 已放行 http(s)。云安全组仍需在云控制台放行入方向 TCP 80/443。"
   fi
 
-  if ! ensure_nginx_cert; then
-    warn "当前仅配置 HTTP(80)。需要 HTTPS 时：把证书放到 /etc/nginx/certs/${DOMAIN}/fullchain.pem 与 key.pem 后重跑 --ingress nginx，或用 --tls-cert/--tls-key 指定。"
+  if [ "$tls_rc" -ne 0 ]; then
+    return 2
   fi
   return 0
 }
@@ -875,8 +1329,6 @@ if [ -f "$ENV_FILE" ]; then
     || echo "DDNSTO_INGRESS=${INGRESS}" >> "$ENV_FILE"
 fi
 
-provision_settings
-
 # 接入层收敛（nginx 为本机幂等配置；lb/acme/none 输出对应指引）。
 INGRESS_RC=0
 case "$INGRESS" in
@@ -886,9 +1338,31 @@ case "$INGRESS" in
   none)  print_manual_guide ;;
 esac
 
+# 证书结果确定后，再收敛“自动推导”的对外地址并回写 .env，随后登录控制台写入
+# /api/settings，避免把 https/wss 写到一个 443 尚未就绪的实例。
+if [ "$INGRESS" = "nginx" ] && [ "$URL_AUTO" = "1" ]; then
+  if ensure_nginx_cert; then
+    EXTERNAL_URL="https://${DOMAIN}"
+  else
+    EXTERNAL_URL="http://${DOMAIN}"
+  fi
+  persist_external_url
+fi
+
+provision_settings
+
 echo
 echo "================================================================"
-ok "DDNSTO 网关安装完成，主域名: ${DOMAIN}，监听: ${LISTEN}，接入模式: ${INGRESS}"
+INSTALL_FAILED=0
+[ "$GATEWAY_RC" = "0" ] || INSTALL_FAILED=1
+if [ "$INGRESS" = "nginx" ] && [ "$INGRESS_RC" != "0" ]; then INSTALL_FAILED=1; fi
+
+if [ "$INSTALL_FAILED" = "0" ]; then
+  ok "DDNSTO 网关安装完成，主域名: ${DOMAIN}，监听: ${LISTEN}，接入模式: ${INGRESS}"
+else
+  warn "网关主体已安装，但存在未通过的检查（见下方说明与幂等重跑命令）。主域名: ${DOMAIN}"
+fi
+
 if [ "$FIRST_INSTALL" = "1" ] && [ -f "${DATA_DIR}/auth.json" ]; then
   warn "检测到 auth.json 已生成，初始密码以 auth.json 为准；.env 中的密码仅首次引导使用。"
 fi
@@ -903,21 +1377,45 @@ AGENT_WS="$(external_to_ws "${EXTERNAL_URL:-https://${DOMAIN}}")"
 echo "----------------------------------------------------------------"
 echo "Agent 一键接入（以控制台「设备卡片」生成的命令为准，地址跟随系统设置）："
 echo "  curl -fsSL ${DOWNLOAD_BASE}/agent-install.sh | sudo bash -s -- --server ${AGENT_WS} --token <设备令牌>"
-if [ "$INGRESS" = "nginx" ] && [ "$INGRESS_RC" = "0" ]; then
-  if tls_material_ready; then
-    echo "控制台地址: ${EXTERNAL_URL} （本机 nginx 已监听 80/443 并反代到 ${LISTEN}）"
+
+RERUN_NGINX="curl -fsSL ${DOWNLOAD_BASE}/server-install.sh | sudo bash -s -- --domain ${DOMAIN} --ingress nginx"
+
+if [ "$INGRESS" = "nginx" ]; then
+  if [ "$INGRESS_RC" = "0" ] && ensure_nginx_cert; then
+    echo "控制台地址: ${EXTERNAL_URL} （nginx 已监听 80/443 并反代到 ${LISTEN}，证书由 acme.sh 自动续期）"
+    if cert_covers_wildcard "$TLS_CERT"; then
+      echo "泛域证书已覆盖 *.${DOMAIN}，设备子域可直接使用 https/wss。"
+    else
+      echo "当前证书覆盖 ${DOMAIN} 与 www.${DOMAIN}；设备泛域 *.${DOMAIN} 需 Cloudflare DNS-01："
+      echo "  重跑时通过环境变量 CF_Token 传入令牌即可签发泛域证书（见 install/README.md）。"
+    fi
+  elif [ "$INGRESS_RC" = "0" ]; then
+    echo "控制台地址: ${EXTERNAL_URL} （nginx 监听 80 反代到 ${LISTEN}；当前未启用 HTTPS）"
+    echo "  云安全组放行入方向 TCP 80；网关端口 ${LISTEN##*:} 仅需本机 nginx 回源，无需对公网开放。"
+  elif [ "$INGRESS_RC" = "2" ]; then
+    warn "nginx/HTTP 已可用，但 HTTPS 证书自动签发失败，对外地址已收敛为 ${EXTERNAL_URL}（HTTP），避免生成不可用的 wss。"
+    echo "  常见原因：主域/www 未解析到本机、云安全组未放行 80、80 被占用，或触发 ACME 频率限制。"
+    echo "  修复 DNS/安全组后幂等重跑（程序与数据保留）："
+    echo "    ${RERUN_NGINX}"
+    echo "  泛域 *.${DOMAIN} 需 DNS-01：重跑时提供 CF_Token；或用 --tls-cert/--tls-key 指定已有证书。"
   else
-    echo "控制台地址: ${EXTERNAL_URL} （本机 nginx 已监听 80 并反代到 ${LISTEN}；当前为 HTTP）"
-    echo "  云防火墙/安全组：请在云控制台放行入方向 TCP 80（配置证书后再放行 443）。"
-    echo "  网关端口 ${LISTEN##*:} 仅需本机 nginx 回源，无需对公网开放。"
-    echo "  启用 HTTPS：将证书放到 /etc/nginx/certs/${DOMAIN}/fullchain.pem 与 key.pem 后重跑 --ingress nginx。"
-    echo "  泛域名 *.${DOMAIN} 需 DNS-01 签发（HTTP-01 不支持通配符），或使用前置 LB/CDN 证书。"
+    warn "nginx 接入层未成功（退出码 ${INGRESS_RC}），网关仍在 ${LISTEN} 运行；按上方报错修复后幂等重跑："
+    echo "    ${RERUN_NGINX}"
   fi
-elif [ "$INGRESS" = "nginx" ]; then
-  warn "nginx 接入层未成功，网关本身仍在 ${LISTEN} 运行；按上方报错修复后可幂等重跑："
-  echo "  curl -fsSL ${DOWNLOAD_BASE}/server-install.sh | sudo bash -s -- --domain ${DOMAIN} --ingress nginx"
+
+  if [ "$URL_AUTO" != "1" ] && ! ensure_nginx_cert && [[ "$EXTERNAL_URL" == https://* ]]; then
+    warn "当前对外地址为手动指定的 ${EXTERNAL_URL}，但本机 443 证书尚未就绪，Agent/wss 可能无法连接。"
+  fi
 elif [ "$INGRESS" = "lb" ]; then
   echo "请按上方 LB/CDN 回源清单配置后，通过 ${EXTERNAL_URL} 访问。"
+elif [ "$INGRESS" = "acme" ]; then
+  echo "控制台地址: ${EXTERNAL_URL} （网关内置 ACME；若证书未就绪，见上方日志与内置 HTTPS 说明）"
+elif [ "$INGRESS" = "none" ]; then
+  echo "当前未配置接入层；参考上方手动清单，对外地址 ${EXTERNAL_URL}。"
 fi
 echo "================================================================"
+
+if [ "$INSTALL_FAILED" != "0" ]; then
+  exit 1
+fi
 exit 0
