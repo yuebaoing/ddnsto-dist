@@ -344,6 +344,9 @@ install_docker() {
   [ -n "$NAME" ] || NAME="$(hostname 2>/dev/null || echo nas)"
   [ -n "$PLATFORM" ] || PLATFORM="docker"
 
+  # .env 仅作为安装器升级时沿用 server/token 的本地状态（权限 600）；真正启动用的
+  # docker-compose.yaml 自包含全部 environment，不再 env_file 引用外部文件，以兼容
+  # NAS 图形化 Compose 与不自动加载同目录 env 的旧版本。
   umask 077
   cat > "${DOCKER_DIR}/.env" <<EOF
 DDNSTO_SERVER=${SERVER}
@@ -353,6 +356,13 @@ DDNSTO_PLATFORM=${PLATFORM}
 EOF
   chmod 600 "${DOCKER_DIR}/.env"
 
+  yaml_q() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+  local y_server y_token y_name y_platform
+  y_server="$(yaml_q "$SERVER")"
+  y_token="$(yaml_q "$TOKEN")"
+  y_name="$(yaml_q "$NAME")"
+  y_platform="$(yaml_q "$PLATFORM")"
+
   cat > "${DOCKER_DIR}/docker-compose.yaml" <<EOF
 services:
   ddnsto-agent:
@@ -360,8 +370,11 @@ services:
     container_name: ddnsto-agent
     restart: unless-stopped
     network_mode: host
-    env_file: .env
     environment:
+      DDNSTO_SERVER: ${y_server}
+      DDNSTO_TOKEN: ${y_token}
+      DDNSTO_NAME: ${y_name}
+      DDNSTO_PLATFORM: ${y_platform}
       DDNSTO_HEARTBEAT_SEC: "30"
     logging:
       driver: json-file
