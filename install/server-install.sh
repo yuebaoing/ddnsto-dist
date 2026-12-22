@@ -50,6 +50,11 @@ CF_Account_ID="${CF_Account_ID:-${CF_ACCOUNT_ID:-}}"
 CF_Key="${CF_Key:-${CF_API_KEY:-${CLOUDFLARE_API_KEY:-}}}"
 CF_Email="${CF_Email:-${CF_EMAIL:-${CLOUDFLARE_EMAIL:-}}}"
 
+# DNS A/泛解析自动同步：PUBLIC_IP 显式指定源站公网 IP（默认经外部服务探测）；
+# DDNSTO_SKIP_DNS=1 或 --no-dns 完全跳过自动 DNS 写入与结尾提示。
+PUBLIC_IP="${PUBLIC_IP:-}"
+DDNSTO_SKIP_DNS="${DDNSTO_SKIP_DNS:-0}"
+
 # 外网接入模式：auto | nginx | lb | acme | none
 INGRESS="${DDNSTO_INGRESS:-auto}"
 TLS_CERT="${TLS_CERT:-}"           # nginx 已有证书 fullchain 路径（可选）
@@ -71,6 +76,7 @@ NGINX_CONF="/etc/nginx/conf.d/ddnsto.conf"
 BIN_DIR="${OPT_DIR}/bin"
 ACCOUNT_BIN="${BIN_DIR}/ddnsto-account"
 RESET_PASSWORD_BIN="${BIN_DIR}/ddnsto-reset-password"
+DNS_BIN="${BIN_DIR}/ddnsto-dns"
 
 # 对外地址是否由安装器按证书状态自动推导（区别于用户显式输入/命令行指定）。
 URL_AUTO=0
@@ -111,10 +117,12 @@ usage() {
       --tls <mode>          nginx 证书策略：auto(默认) | on(强制自动签发) | off(仅HTTP) | manual
       --https               等价 --tls on
       --no-tls              等价 --tls off：不自动申请证书，仅配置 HTTP(80)
-      --cf-token <token>    Cloudflare API Token（DNS-01 签发泛域 *.主域，可选；也可用 CF_Token 环境变量）
+      --cf-token <token>    Cloudflare API Token（DNS-01 签发泛域 *.主域，并自动添加 @/* A 解析；可选；也可用 CF_Token）
       --cf-account-id <id>  Cloudflare Account ID（Token 方式可选；也可用 CF_Account_ID）
       --cf-key <key>        Cloudflare Global API Key（与 --cf-email 配对；也可用 CF_Key）
       --cf-email <mail>     Cloudflare 账户邮箱（Global Key 方式；也可用 CF_Email）
+      --public-ip <ip>      DNS A 记录指向的公网 IP（默认自动探测；前置 LB/CDN 时应指向其接入地址）
+      --no-dns              不自动配置/提示 DNS（也可用 DDNSTO_SKIP_DNS=1）
       --tls-cert <path>     nginx HTTPS 证书 fullchain.pem（可选，需与 --tls-key 同时提供）
       --tls-key <path>      nginx HTTPS 证书私钥 key.pem
       --swap-mb <MB>        低内存机自动 swap 大小，默认 1024；--no-swap 可关闭
@@ -143,6 +151,8 @@ while [ $# -gt 0 ]; do
     --cf-account-id) CF_Account_ID="$2"; shift 2 ;;
     --cf-key) CF_Key="$2"; shift 2 ;;
     --cf-email) CF_Email="$2"; shift 2 ;;
+    --public-ip) PUBLIC_IP="$2"; shift 2 ;;
+    --no-dns) DDNSTO_SKIP_DNS=1; shift ;;
     --tls-cert) TLS_CERT="$2"; shift 2 ;;
     --tls-key) TLS_KEY="$2"; shift 2 ;;
     --swap-mb) SWAP_MB="$2"; shift 2 ;;
@@ -163,6 +173,7 @@ while [ $# -gt 0 ]; do
     --cf-account-id=*) CF_Account_ID="${1#*=}"; shift ;;
     --cf-key=*) CF_Key="${1#*=}"; shift ;;
     --cf-email=*) CF_Email="${1#*=}"; shift ;;
+    --public-ip=*) PUBLIC_IP="${1#*=}"; shift ;;
     --tls-cert=*) TLS_CERT="${1#*=}"; shift ;;
     --tls-key=*) TLS_KEY="${1#*=}"; shift ;;
     --swap-mb=*) SWAP_MB="${1#*=}"; shift ;;
@@ -463,14 +474,21 @@ prompt_tls_options() {
   if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
     cat > /dev/tty <<'EOF'
 
-可选：提供 Cloudflare API Token（DNS-01）以签发泛域证书 *.主域。
-  - 直接回车：只申请主域证书（主域 + www），设备泛域子域仍可经 HTTP 反代访问。
-  - Token 仅保存在本机 /root/.acme.sh 供自动续期，不会写入安装目录、.env 或发布包。
+Cloudflare API Token 用途（同一 Token 做两件事，需 Zone 的 DNS Edit 权限）：
+  1) DNS-01 签发泛域证书 *.主域；
+  2) 本机直连模式下自动添加「主域」和「*.主域」两条 A 解析（DNS only 灰云）。
+  - 直接回车（不提供）：不会自动配置 DNS，也不能签发泛域证书；
+    需自行到 DNS 服务商添加 @ 与 * 两条 A 记录，安装结束时会再次列出具体清单和命令。
+  - Token 仅保存在本机 /root/.acme.sh 与 /root/.config/ddnsto 供续期/换域名复用，
+    不会写入安装目录、.env 或发布包。
 EOF
-    printf "Cloudflare API Token（可留空，输入不回显）: " > /dev/tty
+    printf "Cloudflare API Token（可留空，留空则需自行配置 DNS，输入不回显）: " > /dev/tty
     read -rs token < /dev/tty || true
     printf '\n' > /dev/tty
     CF_Token="$(printf '%s' "$token" | tr -d '[:space:]')"
+    if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
+      printf '%s\n' "  已跳过 Cloudflare 自动配置：请准备为 ${DOMAIN:-你的域名} 手动添加 @ 与 * 的 A 记录（安装结尾给出清单）。" > /dev/tty
+    fi
   fi
 }
 
@@ -1591,6 +1609,123 @@ run_cert_reconcile_once() {
 }
 
 # ---------------------------------------------------------------------------
+# DNS 解析自检 / Cloudflare A·泛解析自动同步（ddnsto-dns）
+# ---------------------------------------------------------------------------
+dns_asset_url() {
+  if [ -n "$GITHUB_REPO" ]; then
+    if [ "$VERSION" = "latest" ]; then
+      echo "https://github.com/${GITHUB_REPO}/releases/latest/download/ddnsto-dns"
+    else
+      echo "https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/ddnsto-dns"
+    fi
+  else
+    echo "${DOWNLOAD_BASE}/ddnsto-dns"
+  fi
+}
+
+ensure_dns_tool() {
+  [ -x "$DNS_BIN" ] && return 0
+  command -v curl >/dev/null 2>&1 || return 1
+  mkdir -p "$BIN_DIR" 2>/dev/null || return 1
+  local url tmp
+  url="$(dns_asset_url)"
+  tmp="$(mktemp 2>/dev/null || echo /tmp/ddnsto-dns.$$)"
+  if download "$url" "$tmp" >/dev/null 2>&1 && head -c 2 "$tmp" 2>/dev/null | grep -q '#!'; then
+    # 转 LF，避免打包带入 CRLF 使 shebang 失效；调用时也显式走 python3 双保险。
+    sed -i 's/\r$//' "$tmp" 2>/dev/null || true
+    install -m 0755 "$tmp" "$DNS_BIN" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+dns_python() { command -v python3 >/dev/null 2>&1 && echo python3 || echo ""; }
+
+maybe_auto_dns() {
+  [ "${DDNSTO_SKIP_DNS:-0}" = "1" ] && return 0
+  is_fqdn_domain || return 0
+  # LB/CDN 模式的解析目标是接入层而非本机公网 IP，不自动写源站 A 记录。
+  [ "$INGRESS" = "lb" ] && return 0
+  local py
+  py="$(dns_python)"
+  if [ -z "$py" ]; then
+    warn "未找到 python3，跳过自动 DNS；可参考 install/README.md 手动配置解析。"
+    return 0
+  fi
+
+  local has_saved=0
+  [ -f /root/.config/ddnsto/cf_token ] && has_saved=1
+  grep -q 'SAVED_CF_Token' "${ACME_HOME}/account.conf" 2>/dev/null && has_saved=1
+  if [ -z "$CF_Token" ] && [ -z "$CF_Key" ] && [ "$has_saved" != "1" ]; then
+    return 0
+  fi
+  if ! ensure_dns_tool; then
+    warn "DNS 工具下载失败，本次无法自动写入 Cloudflare 解析（不影响安装）；请按结尾清单手动添加 A 记录，或网络恢复后重跑安装器。"
+    return 0
+  fi
+
+  local iparg=()
+  [ -n "$PUBLIC_IP" ] && iparg=(--ip "$PUBLIC_IP")
+  log "自动配置 ${DOMAIN} 的 A/泛解析（Cloudflare DNS only）..."
+  CF_Token="${CF_Token:-}" CF_Account_ID="${CF_Account_ID:-}" \
+  CF_Key="${CF_Key:-}" CF_Email="${CF_Email:-}" \
+    "$py" "$DNS_BIN" sync --domain "$DOMAIN" ${iparg[@]+"${iparg[@]}"} \
+    || warn "Cloudflare DNS 自动同步未完成；可按结尾清单手动添加，或稍后运行 $DNS_BIN sync。"
+}
+
+print_dns_hint() {
+  [ "${DDNSTO_SKIP_DNS:-0}" = "1" ] && return 0
+  is_fqdn_domain || return 0
+  [ "$INGRESS" = "lb" ] && return 0
+
+  local iparg=()
+  [ -n "$PUBLIC_IP" ] && iparg=(--ip "$PUBLIC_IP")
+  local py="" tool_ok=0
+  py="$(dns_python)"
+  if [ -n "$py" ] && ensure_dns_tool; then
+    tool_ok=1
+  fi
+
+  # 工具可用且公共 DNS 已正确解析时不打扰；否则（含工具缺失）都打印手动清单。
+  if [ "$tool_ok" = "1" ] && \
+     "$py" "$DNS_BIN" check --domain "$DOMAIN" ${iparg[@]+"${iparg[@]}"} >/dev/null 2>&1; then
+    return 0
+  fi
+
+  echo "----------------------------------------------------------------"
+  warn "域名 ${DOMAIN} 当前未解析到记录（或公共 DNS 尚未生效）。请添加以下两条 A 记录："
+  if [ "$tool_ok" = "1" ]; then
+    "$py" "$DNS_BIN" plan --domain "$DOMAIN" ${iparg[@]+"${iparg[@]}"} || true
+  else
+    local ip="${PUBLIC_IP:-}"
+    if [ -z "$ip" ]; then
+      ip="$(curl -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)"
+    fi
+    ip="${ip:-<服务器公网IPv4>}"
+    echo "  A    ${DOMAIN}        -> ${ip}"
+    echo "  A    *.${DOMAIN}      -> ${ip}"
+    echo "  （Cloudflare 请选择 DNS only 灰云；RDP/SSH 等 TCP 端口不支持橙云代理）"
+  fi
+  echo "  有 Cloudflare Token 时可一键自动配置（需 Zone 的 DNS Edit 权限）："
+  if [ "$tool_ok" = "1" ]; then
+    echo "    sudo $py $DNS_BIN sync -d ${DOMAIN} --token '<CF_API_Token>'"
+  fi
+  echo "  或重跑安装器并传入 --cf-token，安装时自动写入解析与泛域证书。"
+  echo "  换域名后：用 --domain <新域名> 重跑安装器，或执行 $DNS_BIN sync -d <新域名>。"
+}
+
+print_tcp_port_hint() {
+  [ "${FIRST_INSTALL:-0}" = "1" ] || return 0
+  [ "$INGRESS" = "lb" ] && return 0
+  echo "----------------------------------------------------------------"
+  echo "TCP/RDP/SSH 映射端口：请在云安全组与本机防火墙放行自动端口段"
+  echo "  ${TCP_PORT_MIN:-20000}-${TCP_PORT_MAX:-20050}/tcp，以及创建映射时手动指定的端口（如 3389）。"
+  echo "  自定义子域名不改变端口，连接形式为 子域:公网端口（例如 office.${DOMAIN}:3389）。"
+}
+
+# ---------------------------------------------------------------------------
 # 账号运维命令：
 #   ddnsto-account         查看控制台地址/用户，并离线核对 .env 引导密码是否仍可登录
 #   ddnsto-reset-password  直接重写 auth.json 哈希并重启（binary/docker 通用）
@@ -1899,6 +2034,10 @@ if [ -f "$ENV_FILE" ]; then
     || echo "DDNSTO_INGRESS=${INGRESS}" >> "$ENV_FILE"
 fi
 
+# 提供 Cloudflare 凭据（或本机已保存 Token）时，先创建/对齐 A 与泛解析，
+# 让后续 nginx HTTP-01 签发与外网访问更容易成功；失败不阻断安装。
+maybe_auto_dns || true
+
 # 接入层收敛（nginx 为本机幂等配置；lb/acme/none 输出对应指引）。
 INGRESS_RC=0
 case "$INGRESS" in
@@ -2000,6 +2139,11 @@ elif [ "$INGRESS" = "acme" ]; then
 elif [ "$INGRESS" = "none" ]; then
   echo "当前未配置接入层；参考上方手动清单，对外地址 ${EXTERNAL_URL}。"
 fi
+
+# 域名仍未解析时，在结尾给出精确的手动 A/泛解析清单与一键补救命令。
+print_dns_hint || true
+# 首装补充 TCP/RDP 端口段与云安全组放行提醒。
+print_tcp_port_hint || true
 echo "================================================================"
 
 if [ "$INSTALL_FAILED" != "0" ]; then

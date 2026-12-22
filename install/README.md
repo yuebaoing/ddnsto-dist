@@ -150,6 +150,99 @@ curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/ser
   --domain example.com --external-url https://example.com --ingress lb
 ```
 
+#### 防火墙与云安全组端口
+
+网关只监听 TCP，**Agent 全部为出站连接、不需要任何入站端口**。需要在「云厂商安全组」和
+「本机防火墙（firewalld/ufw）」两层同时放行下表中实际用到的端口：
+
+| 端口 / 范围 | 协议 | 是否对公网开放 | 用途 |
+|---|---|---|---|
+| `80` | TCP | 必需 | HTTP 入口、ACME HTTP-01 证书校验，并 301 跳转到 HTTPS |
+| `443` | TCP | 启用 HTTPS 时必需 | 控制台/API、Agent `wss://` 接入、各 HTTP 映射子域 |
+| `8080` | TCP | 按需 | 网关原生监听端口。`nginx`/LB 在本机回源时**无需**对公网开放（建议安装时加 `--listen 127.0.0.1:8080`）；仅 `--ingress none/acme` 直连或 Agent 用 `http://IP:8080` 接入时才放行 |
+| `20000-20050` | TCP | 使用 TCP/RDP 映射时 | 四层映射**自动分配**的公网端口池（`TCP_PORT_MIN`/`TCP_PORT_MAX`，默认 20000–20050） |
+| `3389` 等自定义端口 | TCP | 按映射逐个放行 | 创建 TCP/RDP/SSH 映射时手动指定的公网端口（可落在自动端口段之外），控制台每条映射显示的「公网端口」都要放行 |
+
+> - RDP/TCP 的自定义子域名只改变展示/连接主机名，**不改变端口**：实际连接地址仍是
+>   `子域:公网端口`（例如 `office.example.com:3389`），因此配好 DNS 后仍需放行对应 TCP 端口。
+> - 云安全组无法由安装器代配；本机 `firewalld` 在 `nginx` 模式下会自动放行 `80/443`，
+>   TCP 映射端口请按实际分配放行。`ufw` 默认不随安装器修改。
+> - 请保留你自己运维服务器用的 SSH 端口（通常 `22`），避免改安全组时把自己锁在外面。
+
+firewalld（CentOS/RHEL/Rocky 等）示例：
+
+```bash
+sudo firewall-cmd --permanent --add-service=http --add-service=https
+sudo firewall-cmd --permanent --add-port=20000-20050/tcp   # TCP 自动端口池
+sudo firewall-cmd --permanent --add-port=3389/tcp         # 按实际自定义映射端口增删
+sudo firewall-cmd --reload
+```
+
+ufw（Debian/Ubuntu）示例：
+
+```bash
+sudo ufw allow 80,443/tcp
+sudo ufw allow 20000:20050/tcp
+sudo ufw allow 3389/tcp        # 按实际自定义映射端口增删
+sudo ufw reload
+```
+
+调整 TCP 自动端口池范围（默认 51 个端口）：binary/systemd 部署编辑 `/opt/ddnsto/.env`
+的 `TCP_PORT_MIN` / `TCP_PORT_MAX` 后执行 `sudo systemctl restart ddnsto-gateway`；
+Docker 部署在 `compose.yaml` 的 `environment` 中设置同名变量后 `docker compose up -d`。
+已手动指定的映射端口不受端口池范围限制，但仍需本机监听空闲且防火墙/安全组放行。
+
+#### 域名解析（A / 泛解析）与换域名
+
+证书签发和外网访问都要求域名先指向本机。安装器内置零依赖工具
+`/opt/ddnsto/bin/ddnsto-dns`（安装时自动下载，仅需 `python3`）：
+
+- **提供了 Cloudflare 凭据**（`--cf-token` / `CF_Token`，或本机此前 DNS-01 已保存 Token），
+  且接入方式是本机直连（`nginx` / `acme` / `none`）时，安装器会在签发证书前幂等创建/对齐：
+  - `example.com` 的 A 记录；
+  - `*.example.com` 的 A 记录（泛解析，覆盖各 Web 前缀与 TCP 子域别名）。
+
+  云主机网卡通常是 VPC 内网地址，公网 IP 默认经外部回显服务自动探测；NAT/多线路或前置
+  LB/CDN 时可用 `--public-ip <接入IP>` 显式指定。
+- **没有 Cloudflare Token**（域名在其他 DNS 商，或不想授权 API）时安装不会失败，结尾会打印
+  精确的手动记录清单；也可随时用下面的命令查看：
+
+```bash
+# 查看应添加的两条 A 记录（IP 默认自动探测，可用 --ip 指定）
+sudo /opt/ddnsto/bin/ddnsto-dns plan -d example.com
+
+# 通过公共 DoH 校验根域/随机泛子域是否已生效（绕过本机 hosts 与内网 DNS 视图）
+/opt/ddnsto/bin/ddnsto-dns check -d example.com
+
+# 有 Token 时一键同步（DNS only 灰云）；Token 需该 Zone 的 DNS Edit 权限
+sudo /opt/ddnsto/bin/ddnsto-dns sync -d example.com --token '<CF_API_Token>'
+```
+
+> **必须灰云（DNS only）的场景。** RDP/SSH 等四层 TCP 映射走 `子域:端口` 直连，Cloudflare
+> 橙云代理只代理 HTTP/HTTPS，会让非 HTTP 端口连不通。已存在的橙云记录默认**不覆盖**，避免破坏
+> 前置 CDN/LB；确认要改为直连灰云时加 `--unproxy`。`--ingress lb` 模式同样不自动写源站 A，
+> 解析应指向你的负载均衡/CDN 接入地址。
+
+**换一个新域名**（例如从 `a.example.com` 切到 `b.example.net`）：
+
+```bash
+# 1) 新域名解析：有 CF Token 直接同步（会自动匹配 Token 下对应的 Zone）
+sudo /opt/ddnsto/bin/ddnsto-dns sync -d b.example.net --token '<CF_API_Token>'
+#    没有 Token：按 plan 输出到 DNS 商手动添加，再 check 确认生效。
+
+# 2) 用新域名幂等重跑安装器（会更新主域/对外地址并按新域名收敛证书）
+curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh \
+  | sudo CF_Token='<CF_API_Token>' bash -s -- --domain b.example.net --ingress nginx --tls on
+```
+
+若主域是在控制台「系统设置」里改的（未重跑安装器），DNS 需手动执行第 1 步；证书由
+`ddnsto-cert-reconcile` 按新前缀自动补签，或手动运行
+`sudo /opt/ddnsto/bin/ddnsto-cert-reconcile.sh`。
+
+成功使用的 Token 会另存一份到 `/root/.config/ddnsto/cf_token`（仅 root 可读），与
+`/root/.acme.sh` 的 `SAVED_CF_Token` 一样仅供本机续期和换域名复用；删除该文件即可清除。
+设置 `DDNSTO_SKIP_DNS=1` 或加 `--no-dns` 可完全跳过自动 DNS 写入与结尾提示。
+
 #### 自动 HTTPS（默认）
 
 域名已解析且 80 可达时，`nginx` 模式默认通过 [acme.sh](https://acme.sh) 以 HTTP-01 申请
@@ -316,6 +409,7 @@ sudo grep -E '^CONSOLE_(USER|PASSWORD)=' /opt/ddnsto/.env
 ├── ddnsto-agent-windows-arm64.exe
 ├── ddnsto-gateway-linux-amd64
 ├── console-index.html
+├── ddnsto-dns                  # 可选：DNS 自检/Cloudflare A·泛解析同步（安装器自动下载）
 ├── nginx-ddnsto.conf.example
 └── binaries/<version>/...      # 带版本归档
 ```
@@ -337,8 +431,10 @@ sudo grep -E '^CONSOLE_(USER|PASSWORD)=' /opt/ddnsto/.env
 | server | `--ingress` | 外网接入：`nginx`（首装默认）/ `lb` / `acme` / `none`；升级默认沿用 `.env` 的 `DDNSTO_INGRESS`，无记录为 `none`；`--acme` 为快捷方式 |
 | server | `--tls` | 证书策略：`auto`（首装默认，升级不主动新签）/ `on`（强制自动签发）/ `off`（仅 HTTP）/ `manual`；`--https`、`--no-tls` 为快捷方式 |
 | server | `--tls-cert` / `--tls-key` | 手动 PEM 证书与私钥（也可放到 `/etc/nginx/certs/<域名>/`），提供后跳过自动签发 |
-| server | `--cf-token` / `--cf-account-id` | Cloudflare API Token（可选 Account ID），以 DNS-01 签发含 `*.主域` 的证书；等价环境变量 `CF_Token` / `CF_Account_ID` |
+| server | `--cf-token` / `--cf-account-id` | Cloudflare API Token（可选 Account ID），以 DNS-01 签发含 `*.主域` 的证书；本机直连时还会自动添加根域/泛解析 A 记录；等价环境变量 `CF_Token` / `CF_Account_ID` |
 | server | `--cf-key` / `--cf-email` | Cloudflare Global API Key 与账户邮箱（或 `CF_Key` / `CF_Email`），与 Token 二选一 |
+| server | `--public-ip` | DNS A 记录指向的公网 IPv4（默认自动探测；前置 LB/CDN 时指向接入地址）；等价 `PUBLIC_IP` |
+| server | `--no-dns` | 跳过 Cloudflare A/泛解析自动写入与结尾 DNS 提示；等价 `DDNSTO_SKIP_DNS=1` |
 | server | `--acme-email` | 证书通知邮箱（nginx 自动签发与内置 `acme` 模式共用），缺省 `admin@主域名` |
 | server | `--swap-mb` / `--no-swap` | 低内存机自动创建的 swap 大小（默认 1024MB）/ 关闭自动 swap |
 | server | `--password` / `-p` | 初始管理员密码（不传随机生成，仅首次） |
@@ -346,5 +442,7 @@ sudo grep -E '^CONSOLE_(USER|PASSWORD)=' /opt/ddnsto/.env
 
 也可用环境变量：`DDNSTO_SERVER`、`DDNSTO_TOKEN`、`DDNSTO_NAME`、`DDNSTO_AGENT_IMAGE`、
 `DDNSTO_DOWNLOAD_BASE`、`MAIN_DOMAIN`、`EXTERNAL_URL`、`DDNSTO_INGRESS`、`DDNSTO_TLS`、
-`CF_Token` / `CF_Account_ID`（或 `CF_Key` / `CF_Email`）、`DDNSTO_SWAP_MB`、`DDNSTO_NO_SWAP`、
-`ACME_EMAIL`、`GITHUB_TOKEN` 等。Cloudflare 密钥只用于本机签发与续期，不会写入 `.env` 或发布产物。
+`CF_Token` / `CF_Account_ID`（或 `CF_Key` / `CF_Email`）、`PUBLIC_IP`、`DDNSTO_SKIP_DNS`、
+`TCP_PORT_MIN` / `TCP_PORT_MAX`、
+`DDNSTO_SWAP_MB`、`DDNSTO_NO_SWAP`、
+`ACME_EMAIL`、`GITHUB_TOKEN` 等。Cloudflare 密钥只用于本机 DNS 解析、签发与续期，不会写入 `.env` 或发布产物。
