@@ -11,7 +11,7 @@
   .\agent-install.ps1 -Server wss://你的网关域名 -Token <设备令牌> -Name 办公PC
 
 .EXAMPLE
-  $env:DDNSTO_TOKEN='<设备令牌>'; irm https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.ps1 | iex
+  $env:DDNSTO_TOKEN='<设备令牌>'; irm https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6/agent-install.ps1 | iex
 
 .EXAMPLE
   .\agent-install.ps1 -Uninstall
@@ -22,8 +22,8 @@ param(
   [string]$Token  = $(if ($env:DDNSTO_TOKEN)  { $env:DDNSTO_TOKEN }  else { '' }),
   [string]$Name   = $(if ($env:DDNSTO_NAME)   { $env:DDNSTO_NAME }   else { $env:COMPUTERNAME }),
   [string]$Platform = 'windows',
-  [string]$Base   = 'https://github.com/yuebaoing/ddnsto-dist/releases/latest/download',
-  [string]$Version = 'latest',
+  [string]$Base   = 'https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6',
+  [string]$Version = 'v1.2.6',
   [switch]$Uninstall,
   [switch]$Purge
 )
@@ -130,11 +130,7 @@ if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallD
 if (-not (Test-Path $DataDir))    { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
 
 $fileName = "ddnsto-agent-windows-$arch.exe"
-if ($Version -eq 'latest') {
-  $url = "$Base/$fileName"
-} else {
-  $url = "$Base/binaries/$Version/$fileName"
-}
+$url = "$($Base.TrimEnd('/'))/$fileName"
 $tmp = Join-Path $env:TEMP $fileName
 Write-Step "下载 $url"
 try {
@@ -144,20 +140,32 @@ try {
   Die "下载失败：$($_.Exception.Message)`n可手动下载 $url 放到 $ExePath 后重跑本脚本。"
 }
 
-# 可选 SHA256 校验
+# 可选 SHA256 校验（优先旁车 .sha256，其次 SHA256SUMS.txt）
+$expected = ''
 try {
   $sumUrl = "$url.sha256"
   $sumTmp = "$tmp.sha256"
   Invoke-WebRequest -Uri $sumUrl -OutFile $sumTmp -UseBasicParsing -TimeoutSec 30
   $expected = ((Get-Content $sumTmp -TotalCount 1) -split '\s+')[0].Trim().ToLower()
-  $actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
   Remove-Item $sumTmp -Force -ErrorAction SilentlyContinue
-  if ($expected -and $expected -ne $actual) {
+} catch {
+  try {
+    $sumsTmp = "$tmp.sums.txt"
+    Invoke-WebRequest -Uri "$($Base.TrimEnd('/'))/SHA256SUMS.txt" -OutFile $sumsTmp -UseBasicParsing -TimeoutSec 30
+    $leaf = Split-Path $url -Leaf
+    $line = Get-Content $sumsTmp | Where-Object { $_ -match "\s+$([regex]::Escape($leaf))$" } | Select-Object -First 1
+    if ($line) { $expected = ($line -split '\s+')[0].Trim().ToLower() }
+    Remove-Item $sumsTmp -Force -ErrorAction SilentlyContinue
+  } catch { }
+}
+if ($expected) {
+  $actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+  if ($expected -ne $actual) {
     Die "SHA256 校验失败：期望 $expected，实际 $actual。"
   }
   Write-Ok "SHA256 校验通过"
-} catch {
-  Write-Host "[提示] 未获取到 .sha256 校验文件，跳过校验。" -ForegroundColor Yellow
+} else {
+  Write-Host "[提示] 未获取到 .sha256 / SHA256SUMS.txt 校验文件，跳过校验。" -ForegroundColor Yellow
 }
 
 Move-Item $tmp $ExePath -Force

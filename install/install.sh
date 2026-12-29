@@ -3,7 +3,7 @@
 # DDNSTO 统一安装入口（Linux / 群晖 / 绿联等）
 #
 # 一条命令进入菜单，自行选择安装「服务端（网关）」或「客户端（Agent）」：
-#   curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/install.sh | sudo bash
+#   curl -fsSL https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6/install.sh | sudo bash
 #
 # 也可跳过菜单：第一个参数给角色，其余参数原样透传给对应安装脚本。
 #   curl -fsSL .../install.sh | sudo bash -s -- server --domain example.com
@@ -14,7 +14,7 @@
 # =============================================================================
 set -euo pipefail
 
-DOWNLOAD_BASE="${DDNSTO_DOWNLOAD_BASE:-https://github.com/yuebaoing/ddnsto-dist/releases/latest/download}"
+DOWNLOAD_BASE="${DDNSTO_DOWNLOAD_BASE:-https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6}"
 ROLE="${DDNSTO_ROLE:-}"
 
 c_blue='\033[1;34m'; c_green='\033[1;32m'; c_yellow='\033[1;33m'; c_red='\033[1;31m'; c_off='\033[0m'
@@ -38,7 +38,7 @@ usage() {
   agent : --server <url> --token <设备令牌> [--name <名称>] [--method binary|docker]
 
 通用：
-  --base <url>   覆盖脚本/二进制下载源（默认 GitHub Release latest）
+  --base <url>   覆盖脚本/二进制下载源（默认 Gitee Release v1.2.6）
   -h, --help     显示本帮助
 
 示例：
@@ -135,22 +135,28 @@ download() {
 }
 
 verify_checksum() {
-  local file="$1" url="$2" sum_url="${2}.sha256" tmp expected actual
+  local file="$1" url="$2" tmp expected actual base name
   tmp="$(mktemp)"
-  if download "$sum_url" "$tmp" 2>/dev/null; then
+  if download "${url}.sha256" "$tmp" 2>/dev/null; then
     expected="$(awk '{print $1}' "$tmp" | tr -dc 'a-fA-F0-9')"
-    rm -f "$tmp"
-    if [ -n "$expected" ]; then
-      actual="$(sha256sum "$file" | awk '{print $1}')"
-      if [ "$expected" != "$actual" ]; then
-        die "SHA256 校验失败：期望 $expected，实际 $actual。"
-      fi
-      ok "校验通过: $SCRIPT"
-    fi
   else
-    rm -f "$tmp"
-    warn "缺少 ${SCRIPT}.sha256，跳过校验。"
+    base="${url%/*}"; name="${url##*/}"
+    if download "${base}/SHA256SUMS.txt" "$tmp" 2>/dev/null; then
+      expected="$(awk -v f="$name" '$2==f {print $1; exit}' "$tmp" | tr -dc 'a-fA-F0-9')"
+    else
+      expected=""
+    fi
   fi
+  rm -f "$tmp"
+  if [ -z "$expected" ]; then
+    warn "未提供 ${SCRIPT}.sha256 / SHA256SUMS.txt，跳过校验。"
+    return 0
+  fi
+  actual="$(sha256sum "$file" | awk '{print $1}')"
+  if [ "$expected" != "$actual" ]; then
+    die "SHA256 校验失败：期望 $expected，实际 $actual。"
+  fi
+  ok "校验通过: $SCRIPT"
 }
 
 TMP_SCRIPT="$(mktemp)"

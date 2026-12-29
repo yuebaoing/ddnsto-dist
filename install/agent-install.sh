@@ -3,18 +3,18 @@
 # DDNSTO Agent 一键安装脚本（Linux：群晖 / 绿联 / 通用 systemd / Docker）
 #
 # 最简用法（令牌在控制台「设备卡片 -> 接入命令」获取；域名/API 换成你自己的）：
-#   curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.sh | sudo bash -s -- \
+#   curl -fsSL https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6/agent-install.sh | sudo bash -s -- \
 #       --server wss://你的网关域名 --token <设备令牌> --name 深圳NAS
 #
 # 不带 --server/--token 直接运行时，会在终端依次询问网关 API 地址与令牌。
 #
 # Docker 模式（NAS 推荐，需已装 docker compose）：
-#   curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.sh | sudo bash -s -- \
+#   curl -fsSL https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6/agent-install.sh | sudo bash -s -- \
 #       --method docker --server wss://你的网关域名 --token <设备令牌> --name 深圳NAS
 #
 # 已安装过的机器升级 / 改配置：重复执行即可；不传 --token 时沿用原令牌。
 # 卸载：
-#   curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/agent-install.sh | sudo bash -s -- --uninstall
+#   curl -fsSL https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6/agent-install.sh | sudo bash -s -- --uninstall
 # =============================================================================
 set -euo pipefail
 
@@ -24,11 +24,13 @@ TOKEN="${DDNSTO_TOKEN:-}"
 NAME="${DDNSTO_NAME:-}"
 PLATFORM="${DDNSTO_PLATFORM:-}"
 METHOD="${DDNSTO_METHOD:-auto}"          # auto | binary | docker
-VERSION="${DDNSTO_VERSION:-latest}"
-DOWNLOAD_BASE="${DDNSTO_DOWNLOAD_BASE:-https://github.com/yuebaoing/ddnsto-dist/releases/latest/download}"
+DEFAULT_RELEASE_VERSION="v1.2.6"
+VERSION="${DDNSTO_VERSION:-$DEFAULT_RELEASE_VERSION}"
+DOWNLOAD_BASE="${DDNSTO_DOWNLOAD_BASE:-https://gitee.com/yeubao/ddnsto-dist/releases/download/${DEFAULT_RELEASE_VERSION}}"
+DOWNLOAD_BASE_CUSTOM=0
+[ -n "${DDNSTO_DOWNLOAD_BASE:-}" ] && DOWNLOAD_BASE_CUSTOM=1
 AGENT_IMAGE="${DDNSTO_AGENT_IMAGE:-jingxiang2.gd.ddnsto.com/ddnsto-agent:latest}"
-GITHUB_REPO="${DDNSTO_GITHUB_REPO:-}"    # 例如 owner/repo；设置后可从 GitHub Release 下载
-GITHUB_TOKEN="${GITHUB_TOKEN:-}"        # 私有 Release 下载令牌（可选，不建议写进命令历史）
+GITEE_REPO="${DDNSTO_GITEE_REPO:-}"      # 例如 owner/repo；设置后从 Gitee Release 下载
 
 BIN_NAME="ddnsto-agent"
 INSTALL_DIR="/usr/local/bin"
@@ -56,9 +58,9 @@ usage() {
   -p, --platform <p>     上报平台：linux/synology/docker，默认按安装方式自动
   -m, --method <mode>    auto(默认) | binary | docker
       --image <ref>      Docker 模式镜像，默认 jingxiang2.gd.ddnsto.com/ddnsto-agent:latest
-      --base <url>       二进制下载根地址（安装包分发源），默认 https://github.com/yuebaoing/ddnsto-dist/releases/latest/download
-      --version <ver>    版本目录/标签，默认 latest
-      --github <o/r>     从 GitHub Release 下载（替代 --base）
+      --base <url>       二进制下载根地址（安装包分发源），默认 https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6
+      --version <ver>    Gitee Release 标签，默认 v1.2.6
+      --gitee <o/r>      从 Gitee Release 下载（替代 --base）
       --uninstall        停止并卸载服务（保留配置）
       --purge            与 --uninstall 合用，同时删除配置
   -h, --help             显示帮助
@@ -75,9 +77,9 @@ parse_args() {
       -p|--platform) PLATFORM="$2"; shift 2 ;;
       -m|--method)   METHOD="$2"; shift 2 ;;
       --image)       AGENT_IMAGE="$2"; shift 2 ;;
-      --base)        DOWNLOAD_BASE="$2"; shift 2 ;;
+      --base)        DOWNLOAD_BASE="$2"; DOWNLOAD_BASE_CUSTOM=1; shift 2 ;;
       --version)     VERSION="$2"; shift 2 ;;
-      --github)      GITHUB_REPO="$2"; shift 2 ;;
+      --gitee)       GITEE_REPO="$2"; shift 2 ;;
       --uninstall)   UNINSTALL=1; shift ;;
       --purge)       PURGE=1; shift ;;
       -h|--help)     usage; exit 0 ;;
@@ -87,9 +89,9 @@ parse_args() {
       --platform=*)  PLATFORM="${1#*=}"; shift ;;
       --method=*)    METHOD="${1#*=}"; shift ;;
       --image=*)     AGENT_IMAGE="${1#*=}"; shift ;;
-      --base=*)      DOWNLOAD_BASE="${1#*=}"; shift ;;
+      --base=*)      DOWNLOAD_BASE="${1#*=}"; DOWNLOAD_BASE_CUSTOM=1; shift ;;
       --version=*)   VERSION="${1#*=}"; shift ;;
-      --github=*)    GITHUB_REPO="${1#*=}"; shift ;;
+      --gitee=*)     GITEE_REPO="${1#*=}"; shift ;;
       *) die "未知参数: $1（用 -h 查看帮助）" ;;
     esac
   done
@@ -191,11 +193,7 @@ download() {
   local url="$1" dest="$2"
   log "下载: $url"
   if command -v curl >/dev/null 2>&1; then
-    local auth=()
-    if [ -n "$GITHUB_TOKEN" ] && [[ "$url" == *githubusercontent.com* || "$url" == *github.com* ]]; then
-      auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-    fi
-    curl -fL --retry 3 --connect-timeout 15 "${auth[@]}" -o "$dest" "$url"
+    curl -fL --retry 3 --connect-timeout 15 -o "$dest" "$url"
   elif command -v wget >/dev/null 2>&1; then
     wget -q --tries=3 -O "$dest" "$url"
   else
@@ -203,43 +201,37 @@ download() {
   fi
 }
 
-# 组装二进制下载地址（优先 --base；设置 --github 时走 Release）
+# 组装二进制下载地址（优先 --base；设置 --gitee 时走 Gitee Release）
 binary_url() {
   local arch="$1"
   local file="${BIN_NAME}-linux-${arch}"
-  if [ -n "$GITHUB_REPO" ]; then
-    if [ "$VERSION" = "latest" ]; then
-      echo "https://github.com/${GITHUB_REPO}/releases/latest/download/${file}"
-    else
-      echo "https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/${file}"
-    fi
-  else
-    # latest 用固定文件名；带版本时走版本子目录
-    if [ "$VERSION" = "latest" ]; then
-      echo "${DOWNLOAD_BASE}/${file}"
-    else
-      echo "${DOWNLOAD_BASE}/binaries/${VERSION}/${file}"
-    fi
-  fi
+  echo "${DOWNLOAD_BASE}/${file}"
 }
 
 verify_checksum() {
-  # $1=已下载文件  $2=二进制 URL（旁车 .sha256 为 <url>.sha256）
-  local file="$1" url="$2" sum_url="${2}.sha256" tmp_sum
+  # $1=已下载文件  $2=二进制 URL（优先 <url>.sha256，其次同目录 SHA256SUMS.txt）
+  local file="$1" url="$2" tmp_sum expected actual base name
   tmp_sum="$(mktemp)"
-  if download "$sum_url" "$tmp_sum" 2>/dev/null; then
-    local expected actual
+  if download "${url}.sha256" "$tmp_sum" 2>/dev/null; then
     expected="$(awk '{print $1}' "$tmp_sum" | tr -dc 'a-fA-F0-9')"
-    actual="$(sha256sum "$file" | awk '{print $1}')"
-    rm -f "$tmp_sum"
-    if [ -n "$expected" ] && [ "$expected" != "$actual" ]; then
-      die "SHA256 校验失败：期望 $expected，实际 $actual。文件可能损坏或被篡改。"
-    fi
-    ok "SHA256 校验通过"
   else
-    rm -f "$tmp_sum"
-    warn "未提供 .sha256 校验文件，跳过完整性校验。"
+    base="${url%/*}"; name="${url##*/}"
+    if download "${base}/SHA256SUMS.txt" "$tmp_sum" 2>/dev/null; then
+      expected="$(awk -v f="$name" '$2==f {print $1; exit}' "$tmp_sum" | tr -dc 'a-fA-F0-9')"
+    else
+      expected=""
+    fi
   fi
+  rm -f "$tmp_sum"
+  if [ -z "$expected" ]; then
+    warn "未提供 .sha256 / SHA256SUMS.txt 校验文件，跳过完整性校验。"
+    return 0
+  fi
+  actual="$(sha256sum "$file" | awk '{print $1}')"
+  if [ "$expected" != "$actual" ]; then
+    die "SHA256 校验失败：期望 $expected，实际 $actual。文件可能损坏或被篡改。"
+  fi
+  ok "SHA256 校验通过"
 }
 
 write_env_file() {
@@ -418,6 +410,12 @@ do_uninstall() {
 
 main() {
   parse_args "$@"
+  [ "$VERSION" = "latest" ] && VERSION="$DEFAULT_RELEASE_VERSION"
+  if [ -n "$GITEE_REPO" ]; then
+    DOWNLOAD_BASE="https://gitee.com/${GITEE_REPO}/releases/download/${VERSION}"
+  elif [ "$DOWNLOAD_BASE_CUSTOM" = "0" ]; then
+    DOWNLOAD_BASE="https://gitee.com/yeubao/ddnsto-dist/releases/download/${VERSION}"
+  fi
   if [ "$UNINSTALL" = "1" ]; then
     do_uninstall
     exit 0

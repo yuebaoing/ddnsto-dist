@@ -12,7 +12,7 @@
 
 .EXAMPLE
   # 管理员 PowerShell：一条命令，进入后按菜单选择
-  irm https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/install.ps1 | iex
+  irm https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6/install.ps1 | iex
 
 .EXAMPLE
   .\install.ps1 -Role Agent -Server https://你的域名 -Token <设备令牌> -Name 办公PC
@@ -24,12 +24,12 @@
 param(
   [ValidateSet('', 'Agent', 'Server')]
   [string]$Role = '',
-  [string]$Base = 'https://github.com/yuebaoing/ddnsto-dist/releases/latest/download',
+  [string]$Base = 'https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6',
   [string]$Server = $(if ($env:DDNSTO_SERVER) { $env:DDNSTO_SERVER } else { '' }),
   [string]$Token  = $(if ($env:DDNSTO_TOKEN)  { $env:DDNSTO_TOKEN }  else { '' }),
   [string]$Name   = $(if ($env:DDNSTO_NAME)   { $env:DDNSTO_NAME }   else { $env:COMPUTERNAME }),
   [string]$Platform = 'windows',
-  [string]$Version = 'latest',
+  [string]$Version = 'v1.2.6',
   [switch]$Uninstall,
   [switch]$Purge
 )
@@ -97,24 +97,36 @@ try {
   Die "下载失败：$($_.Exception.Message)`n可手动下载 $url 后执行。"
 }
 
-# 可选 SHA256 校验
+# 可选 SHA256 校验（优先旁车 .sha256，其次 SHA256SUMS.txt）
+$expected = ''
 try {
   $sumTmp = "$tmp.sha256"
   Invoke-WebRequest -Uri "$url.sha256" -OutFile $sumTmp -UseBasicParsing -TimeoutSec 30
   $expected = ((Get-Content $sumTmp -TotalCount 1) -split '\s+')[0].Trim().ToLower()
-  $actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
   Remove-Item $sumTmp -Force -ErrorAction SilentlyContinue
-  if ($expected -and $expected -ne $actual) {
+} catch {
+  try {
+    $sumsTmp = "$tmp.sums.txt"
+    Invoke-WebRequest -Uri "$($Base.TrimEnd('/'))/SHA256SUMS.txt" -OutFile $sumsTmp -UseBasicParsing -TimeoutSec 30
+    $leaf = Split-Path $url -Leaf
+    $line = Get-Content $sumsTmp | Where-Object { $_ -match "\s+$([regex]::Escape($leaf))$" } | Select-Object -First 1
+    if ($line) { $expected = ($line -split '\s+')[0].Trim().ToLower() }
+    Remove-Item $sumsTmp -Force -ErrorAction SilentlyContinue
+  } catch { }
+}
+if ($expected) {
+  $actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+  if ($expected -ne $actual) {
     Die "SHA256 校验失败：期望 $expected，实际 $actual。"
   }
   Write-Ok "校验通过: agent-install.ps1"
-} catch {
-  Write-Tip "未获取到 agent-install.ps1.sha256，跳过校验。"
+} else {
+  Write-Tip "未获取到 agent-install.ps1.sha256 / SHA256SUMS.txt，跳过校验。"
 }
 
 # 仅转发子脚本声明的参数；未显式提供的项由子脚本自行询问或读环境变量。
 $fwd = @{}
-foreach ($name in 'Server', 'Token', 'Name', 'Platform', 'Version') {
+foreach ($name in 'Base', 'Server', 'Token', 'Name', 'Platform', 'Version') {
   $value = Get-Variable -Name $name -ValueOnly
   if ($value) { $fwd[$name] = $value }
 }

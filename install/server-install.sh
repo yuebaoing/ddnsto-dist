@@ -3,7 +3,7 @@
 # DDNSTO 网关服务端一键安装（Linux x86_64，二进制 + systemd；可选 Docker）
 #
 # 全新 VPS 最简用法（域名泛解析 *.example.com 已指向本机，或域名接入前置 LB/CDN）：
-#   curl -fsSL https://github.com/yuebaoing/ddnsto-dist/releases/latest/download/server-install.sh | sudo bash -s -- \
+#   curl -fsSL https://gitee.com/yeubao/ddnsto-dist/releases/download/v1.2.6/server-install.sh | sudo bash -s -- \
 #       --domain example.com
 #
 # 脚本会：
@@ -13,7 +13,7 @@
 #   - 低内存机器自动创建 swap，避免安装 nginx / 解压二进制时被 OOM 杀掉
 #   - 按 --ingress 配置外网入口：
 #       nginx（默认首装）: 自动安装 nginx；域名模式默认自动申请证书并监听 80/443
-#                         （主域 HTTP-01；提供 Cloudflare Token 时走 DNS-01 泛域证书）
+#                         （主域 HTTP-01；提供 Cloudflare Token 或阿里云 AccessKey 时走 DNS-01 泛域证书）
 #       lb              : 前置负载均衡/CDN（火山 ALB、Cloudflare、宝塔等），只输出回源清单
 #       acme            : 网关内置 Let's Encrypt 自动 HTTPS（域名直连、无前置代理）
 #       none            : 不改动接入层，仅运行网关端口
@@ -36,19 +36,27 @@ CONSOLE_USER="${CONSOLE_USER:-admin}"
 PASSWORD="${CONSOLE_PASSWORD:-}"
 LISTEN="${LISTEN_ADDR:-0.0.0.0:8080}"
 METHOD="${DDNSTO_SERVER_METHOD:-binary}"     # binary | docker
-VERSION="${DDNSTO_VERSION:-latest}"
-DOWNLOAD_BASE="${DDNSTO_DOWNLOAD_BASE:-https://github.com/yuebaoing/ddnsto-dist/releases/latest/download}"
+DEFAULT_RELEASE_VERSION="v1.2.6"
+VERSION="${DDNSTO_VERSION:-$DEFAULT_RELEASE_VERSION}"
+DOWNLOAD_BASE="${DDNSTO_DOWNLOAD_BASE:-https://gitee.com/yeubao/ddnsto-dist/releases/download/${DEFAULT_RELEASE_VERSION}}"
+DOWNLOAD_BASE_CUSTOM=0
+[ -n "${DDNSTO_DOWNLOAD_BASE:-}" ] && DOWNLOAD_BASE_CUSTOM=1
 GATEWAY_IMAGE="${GATEWAY_IMAGE:-192.168.10.17:15000/ddnsto-gateway:latest}"
 ACME_EMAIL="${ACME_EMAIL:-}"
-GITHUB_REPO="${DDNSTO_GITHUB_REPO:-}"
-GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+GITEE_REPO="${DDNSTO_GITEE_REPO:-}"
 
-# Cloudflare DNS-01（可选，仅用于泛域证书；不会写入安装目录/.env/发布包，
-# acme.sh 会按其自身约定保存在 /root/.acme.sh 下用于自动续期）。
+# DNS 服务商 API 凭据（可选，仅用于 DNS-01 泛域证书与 A/泛解析自动同步；不会写入
+# 安装目录/.env/发布包，ddnsto-dns 与 acme.sh 会保存在本机 root-only 文件用于续期）。
+# 支持 Cloudflare（Token / Global Key）与阿里云云解析 DNS（AccessKey ID/Secret）。
 CF_Token="${CF_Token:-${CLOUDFLARE_API_TOKEN:-${CF_API_TOKEN:-}}}"
 CF_Account_ID="${CF_Account_ID:-${CF_ACCOUNT_ID:-}}"
 CF_Key="${CF_Key:-${CF_API_KEY:-${CLOUDFLARE_API_KEY:-}}}"
 CF_Email="${CF_Email:-${CF_EMAIL:-${CLOUDFLARE_EMAIL:-}}}"
+Ali_Key="${Ali_Key:-${ALIYUN_ACCESS_KEY_ID:-${ALIBABA_CLOUD_ACCESS_KEY_ID:-${ALI_ACCESS_KEY_ID:-}}}}"
+Ali_Secret="${Ali_Secret:-${ALIYUN_ACCESS_KEY_SECRET:-${ALIBABA_CLOUD_ACCESS_KEY_SECRET:-${ALI_ACCESS_KEY_SECRET:-}}}}"
+DNS_PROVIDER="${DDNSTO_DNS_PROVIDER:-auto}"
+CF_CREDS_INVALID=0
+ALI_CREDS_INVALID=0
 
 # DNS A/泛解析自动同步：PUBLIC_IP 显式指定源站公网 IP（默认经外部服务探测）；
 # DDNSTO_SKIP_DNS=1 或 --no-dns 完全跳过自动 DNS 写入与结尾提示。
@@ -73,6 +81,8 @@ ENV_FILE="${OPT_DIR}/.env"
 UNIT_FILE="/etc/systemd/system/ddnsto-gateway.service"
 DOCKER_COMPOSE="${OPT_DIR}/docker-compose.yaml"
 NGINX_CONF="/etc/nginx/conf.d/ddnsto.conf"
+NGINX_APP_CACHE_DIR="/var/cache/nginx/ddnsto_assets"
+NGINX_APP_STATIC_DIR="/var/lib/nginx/ddnsto-static"
 BIN_DIR="${OPT_DIR}/bin"
 ACCOUNT_BIN="${BIN_DIR}/ddnsto-account"
 RESET_PASSWORD_BIN="${BIN_DIR}/ddnsto-reset-password"
@@ -109,7 +119,8 @@ usage() {
   -m, --method <mode>       binary(默认) | docker
       --image <ref>         Docker 模式镜像
       --base <url>          二进制/控制台下载根地址
-      --version <ver>       版本，默认 latest
+      --version <ver>       Gitee Release 标签，默认 v1.2.6
+      --gitee <o/r>         从 Gitee Release 下载（替代 --base）
       --ingress <mode>      外网接入：nginx(默认首装) | lb(前置负载均衡/CDN) | acme(内置HTTPS) | none
                             选择会记录到 .env(DDNSTO_INGRESS)，后续升级/覆盖安装默认沿用
       --acme                等价 --ingress acme
@@ -121,6 +132,9 @@ usage() {
       --cf-account-id <id>  Cloudflare Account ID（Token 方式可选；也可用 CF_Account_ID）
       --cf-key <key>        Cloudflare Global API Key（与 --cf-email 配对；也可用 CF_Key）
       --cf-email <mail>     Cloudflare 账户邮箱（Global Key 方式；也可用 CF_Email）
+      --ali-key-id <id>     阿里云 AccessKey ID（DNS-01 签发泛域 *.主域，并自动添加 @/* A 解析；也可用 Ali_Key）
+      --ali-key-secret <sec> 阿里云 AccessKey Secret（与 --ali-key-id 配对；也可用 Ali_Secret）
+      --dns-provider <name> DNS 服务商：auto(默认，优先沿用本机已选) | cloudflare | aliyun
       --public-ip <ip>      DNS A 记录指向的公网 IP（默认自动探测；前置 LB/CDN 时应指向其接入地址）
       --no-dns              不自动配置/提示 DNS（也可用 DDNSTO_SKIP_DNS=1）
       --tls-cert <path>     nginx HTTPS 证书 fullchain.pem（可选，需与 --tls-key 同时提供）
@@ -139,8 +153,9 @@ while [ $# -gt 0 ]; do
     -l|--listen) LISTEN="$2"; shift 2 ;;
     -m|--method) METHOD="$2"; shift 2 ;;
     --image) GATEWAY_IMAGE="$2"; shift 2 ;;
-    --base) DOWNLOAD_BASE="$2"; shift 2 ;;
+    --base) DOWNLOAD_BASE="$2"; DOWNLOAD_BASE_CUSTOM=1; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --gitee) GITEE_REPO="$2"; shift 2 ;;
     --ingress) INGRESS="$2"; shift 2 ;;
     --acme) INGRESS="acme"; shift ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
@@ -151,6 +166,9 @@ while [ $# -gt 0 ]; do
     --cf-account-id) CF_Account_ID="$2"; shift 2 ;;
     --cf-key) CF_Key="$2"; shift 2 ;;
     --cf-email) CF_Email="$2"; shift 2 ;;
+    --ali-key-id|--aliyun-key-id) Ali_Key="$2"; shift 2 ;;
+    --ali-key-secret|--aliyun-key-secret) Ali_Secret="$2"; shift 2 ;;
+    --dns-provider) DNS_PROVIDER="$2"; shift 2 ;;
     --public-ip) PUBLIC_IP="$2"; shift 2 ;;
     --no-dns) DDNSTO_SKIP_DNS=1; shift ;;
     --tls-cert) TLS_CERT="$2"; shift 2 ;;
@@ -164,8 +182,9 @@ while [ $# -gt 0 ]; do
     --listen=*) LISTEN="${1#*=}"; shift ;;
     --method=*) METHOD="${1#*=}"; shift ;;
     --image=*) GATEWAY_IMAGE="${1#*=}"; shift ;;
-    --base=*) DOWNLOAD_BASE="${1#*=}"; shift ;;
+    --base=*) DOWNLOAD_BASE="${1#*=}"; DOWNLOAD_BASE_CUSTOM=1; shift ;;
     --version=*) VERSION="${1#*=}"; shift ;;
+    --gitee=*) GITEE_REPO="${1#*=}"; shift ;;
     --ingress=*) INGRESS="${1#*=}"; shift ;;
     --acme-email=*) ACME_EMAIL="${1#*=}"; shift ;;
     --tls=*) TLS_MODE="${1#*=}"; shift ;;
@@ -173,6 +192,9 @@ while [ $# -gt 0 ]; do
     --cf-account-id=*) CF_Account_ID="${1#*=}"; shift ;;
     --cf-key=*) CF_Key="${1#*=}"; shift ;;
     --cf-email=*) CF_Email="${1#*=}"; shift ;;
+    --ali-key-id=*|--aliyun-key-id=*) Ali_Key="${1#*=}"; shift ;;
+    --ali-key-secret=*|--aliyun-key-secret=*) Ali_Secret="${1#*=}"; shift ;;
+    --dns-provider=*) DNS_PROVIDER="${1#*=}"; shift ;;
     --public-ip=*) PUBLIC_IP="${1#*=}"; shift ;;
     --tls-cert=*) TLS_CERT="${1#*=}"; shift ;;
     --tls-key=*) TLS_KEY="${1#*=}"; shift ;;
@@ -180,6 +202,13 @@ while [ $# -gt 0 ]; do
     *) die "未知参数: $1（用 -h 查看帮助）" ;;
   esac
 done
+
+[ "$VERSION" = "latest" ] && VERSION="$DEFAULT_RELEASE_VERSION"
+if [ -n "$GITEE_REPO" ]; then
+  DOWNLOAD_BASE="https://gitee.com/${GITEE_REPO}/releases/download/${VERSION}"
+elif [ "$DOWNLOAD_BASE_CUSTOM" = "0" ]; then
+  DOWNLOAD_BASE="https://gitee.com/yeubao/ddnsto-dist/releases/download/${VERSION}"
+fi
 
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限：请用 sudo bash -s -- ... 运行。"
 
@@ -442,22 +471,168 @@ prompt_external_url() {
   fi
 }
 
-# nginx + 公网域名首装时，询问是否自动 HTTPS，以及可选的 Cloudflare DNS-01 凭据。
+has_cf_creds() { [ -n "$CF_Token" ] || [ -n "$CF_Key" ]; }
+has_ali_creds() { [ -n "$Ali_Key" ] && [ -n "$Ali_Secret" ]; }
+
+saved_dns_provider() {
+  local f="/root/.config/ddnsto/dns_provider" p=""
+  [ -r "$f" ] || return 0
+  p="$(tr -d '[:space:]' < "$f" 2>/dev/null | tr 'A-Z' 'a-z' || true)"
+  case "$p" in cloudflare|aliyun) echo "$p" ;; esac
+}
+
+dns_provider_effective() {
+  case "$DNS_PROVIDER" in
+    cloudflare)
+      has_cf_creds && echo cloudflare
+      return 0 ;;
+    aliyun)
+      has_ali_creds && echo aliyun
+      return 0 ;;
+  esac
+  local sp=""
+  sp="$(saved_dns_provider)"
+  if [ "$sp" = "cloudflare" ] && has_cf_creds; then echo cloudflare; return 0; fi
+  if [ "$sp" = "aliyun" ] && has_ali_creds; then echo aliyun; return 0; fi
+  if has_cf_creds; then echo cloudflare; return 0; fi
+  if has_ali_creds; then echo aliyun; return 0; fi
+  return 0
+}
+
+# 预校验 Cloudflare 凭据；返回 0=凭据有效且能看到目标 Zone，6=凭据无效/过期，5=未校验（网络/权限/缺 python3）。
+cf_creds_probe() {
+  command -v python3 >/dev/null 2>&1 || return 5
+  CF_PROBE_TOKEN="${CF_Token:-}" CF_PROBE_KEY="${CF_Key:-}" CF_PROBE_EMAIL="${CF_Email:-}" \
+    python3 - "$DOMAIN" <<'CF_PROBE_PY' >/dev/null 2>&1
+import json, os, sys, urllib.error, urllib.parse, urllib.request
+domain = sys.argv[1].strip().lower().rstrip(".")
+token = os.environ.get("CF_PROBE_TOKEN", "").strip()
+key = os.environ.get("CF_PROBE_KEY", "").strip()
+email = os.environ.get("CF_PROBE_EMAIL", "").strip()
+headers = {"User-Agent": "ddnsto-install-probe/1.0", "Accept": "application/json"}
+if token:
+    headers["Authorization"] = "Bearer " + token
+elif key and email:
+    headers["X-Auth-Key"] = key
+    headers["X-Auth-Email"] = email
+else:
+    sys.exit(5)
+labels = domain.split(".")
+for i in range(0, max(1, len(labels) - 1)):
+    cand = ".".join(labels[i:])
+    url = "https://api.cloudflare.com/client/v4/zones?name=" + urllib.parse.quote(cand) + "&status=active&per_page=50"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=12) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            sys.exit(5)
+        errs = body.get("errors") or []
+        code = errs[0].get("code") if errs and isinstance(errs[0], dict) else None
+        msg = str(errs[0].get("message", "") if errs and isinstance(errs[0], dict) else "")
+        low = msg.lower()
+        if e.code == 401 or code in (1000, 9109) or "invalid api token" in low or "invalid access token" in low:
+            sys.exit(6)
+        sys.exit(5)
+    except Exception:
+        sys.exit(5)
+    if body.get("success") and isinstance(body.get("result"), list) and body["result"]:
+        sys.exit(0)
+sys.exit(5)
+CF_PROBE_PY
+}
+
+# 预校验阿里云云解析凭据；返回 0=凭据有效且能看到目标域名，6=凭据无效，5=未校验（网络/权限/缺 python3）。
+ali_creds_probe() {
+  command -v python3 >/dev/null 2>&1 || return 5
+  ALI_PROBE_KEY="${Ali_Key:-}" ALI_PROBE_SECRET="${Ali_Secret:-}" \
+    python3 - "$DOMAIN" <<'ALI_PROBE_PY' >/dev/null 2>&1
+import base64, hashlib, hmac, json, os, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+domain = sys.argv[1].strip().lower().rstrip(".")
+key_id = os.environ.get("ALI_PROBE_KEY", "").strip()
+key_secret = os.environ.get("ALI_PROBE_SECRET", "").strip()
+if not key_id or not key_secret:
+    sys.exit(5)
+def enc(v):
+    return urllib.parse.quote(str(v), safe="-_.~")
+def call(action, extra):
+    params = {
+        "Action": action, "Format": "JSON", "Version": "2015-01-09",
+        "AccessKeyId": key_id, "SignatureMethod": "HMAC-SHA1",
+        "Timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "SignatureVersion": "1.0", "SignatureNonce": uuid.uuid4().hex,
+    }
+    for k, v in extra.items():
+        if v:
+            params[k] = str(v)
+    canonical = "&".join("%s=%s" % (enc(k), enc(v)) for k, v in sorted(params.items()))
+    sts = "GET&%2F&" + enc(canonical)
+    digest = hmac.new((key_secret + "&").encode(), sts.encode(), hashlib.sha1).digest()
+    params["Signature"] = base64.b64encode(digest).decode()
+    url = "https://alidns.aliyuncs.com/?" + "&".join(
+        "%s=%s" % (enc(k), enc(v)) for k, v in sorted(params.items()))
+    req = urllib.request.Request(url, headers={"User-Agent": "ddnsto-install-probe/1.0", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=12) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return e.code, {}
+    except Exception:
+        return 0, {}
+invalid_codes = {
+    "InvalidAccessKeyId.NotFound", "InvalidAccessKeyId", "InvalidAccessKeyId.Inactive",
+    "InvalidAccessKeyId.Status", "MissingAccessKeyId", "SignatureDoesNotMatch",
+}
+not_found_codes = {
+    "DomainNotExist", "DomainNotExistInAccount", "InvalidDomainName.NoExist", "InvalidDomainName.NotFound",
+}
+labels = domain.split(".")
+for i in range(0, max(1, len(labels) - 1)):
+    cand = ".".join(labels[i:])
+    st, body = call("DescribeDomainInfo", {"DomainName": cand})
+    code = str(body.get("Code", "") or "")
+    msg = str(body.get("Message", "") or "")
+    if st == 401 or code in invalid_codes:
+        sys.exit(6)
+    if st == 200 and not code and body.get("DomainName"):
+        sys.exit(0)
+    if code in not_found_codes or "NotExist" in code or "InvalidDomainName" in code:
+        continue
+    if st == 0 or code:
+        sys.exit(5)
+sys.exit(5)
+ALI_PROBE_PY
+}
+
+# nginx + 公网域名首装时，询问是否自动 HTTPS，以及可选的 DNS 服务商 API 凭据
+# （Cloudflare API Token / 阿里云云解析 AccessKey，用于 DNS-01 泛域证书与 A 解析同步）。
 prompt_tls_options() {
-  [ "$UPGRADE" = "1" ] && return 0
   [ "$INGRESS" = "nginx" ] || return 0
   is_fqdn_domain || return 0
   [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] && return 0
   case "$TLS_MODE" in auto|on) ;; *) return 0 ;; esac
+  # 升级时已有约定目录证书则跳过；若上次证书未就绪（如 DNS/API 失败），
+  # 仍允许在终端补录凭据，避免反复重跑时永远复用失效凭据。
+  if [ "$UPGRADE" = "1" ] && \
+     [ -f "/etc/nginx/certs/${DOMAIN}/fullchain.pem" ] && \
+     [ -f "/etc/nginx/certs/${DOMAIN}/key.pem" ]; then
+    return 0
+  fi
 
   ACME_EMAIL="${ACME_EMAIL:-admin@${DOMAIN}}"
 
-  # 非交互：auto 直接尝试 HTTP-01；Cloudflare 凭据只来自环境变量/参数，不阻塞安装。
+  # 非交互：auto 直接尝试 HTTP-01；DNS API 凭据只来自环境变量/参数，不阻塞安装。
   if ! tty_available; then
     return 0
   fi
 
-  local ans mail token
+  local ans mail token provider attempt probe_rc
   printf "\n是否由安装器自动申请并配置 HTTPS 证书？Y/n [Y]: " > /dev/tty
   read -r ans < /dev/tty || true
   case "${ans:-Y}" in
@@ -471,24 +646,109 @@ prompt_tls_options() {
     ACME_EMAIL="$(printf '%s' "$mail" | tr -d '[:space:]')"
   fi
 
-  if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
-    cat > /dev/tty <<'EOF'
+  if has_cf_creds || has_ali_creds; then
+    return 0
+  fi
 
-Cloudflare API Token 用途（同一 Token 做两件事，需 Zone 的 DNS Edit 权限）：
-  1) DNS-01 签发泛域证书 *.主域；
-  2) 本机直连模式下自动添加「主域」和「*.主域」两条 A 解析（DNS only 灰云）。
-  - 直接回车（不提供）：不会自动配置 DNS，也不能签发泛域证书；
-    需自行到 DNS 服务商添加 @ 与 * 两条 A 记录，安装结束时会再次列出具体清单和命令。
-  - Token 仅保存在本机 /root/.acme.sh 与 /root/.config/ddnsto 供续期/换域名复用，
+  cat > /dev/tty <<'EOF'
+
+DNS 服务商 API 用途（同一组凭据做两件事）：
+  1) DNS-01 签发泛域证书 *.主域（HTTP-01 不能签发通配符证书）；
+  2) 本机直连模式下自动添加「主域」和「*.主域」两条 A 解析。
+  - 可选 Cloudflare API Token（Zone:DNS Edit）或阿里云云解析 AccessKey ID/Secret
+    （建议创建专用 RAM 用户并授予 AliyunDNSFullAccess，或解析记录的查询/新增/修改权限）；
+  - 不提供：不会自动配置 DNS，也不能签发泛域证书，需自行添加 @ 与 * 两条 A 记录；
+  - 凭据仅保存在本机 /root/.config/ddnsto 与 /root/.acme.sh 供续期/换域名复用，
     不会写入安装目录、.env 或发布包。
 EOF
+
+  provider="$DNS_PROVIDER"
+  if [ "$provider" = "auto" ]; then
+    printf "\n请选择 DNS 服务商 API（回车默认 1）：\n  1) Cloudflare API Token\n  2) 阿里云云解析 DNS（AccessKey ID + Secret）\n  0) 不提供（仅手动配置 DNS）\n选择 [1]: " > /dev/tty
+    read -r ans < /dev/tty || true
+    case "${ans:-1}" in
+      0|n|N|no|NO) provider="none" ;;
+      2|aliyun|ali|阿里云|阿里) provider="aliyun" ;;
+      *) provider="cloudflare" ;;
+    esac
+    [ "$provider" = "none" ] || DNS_PROVIDER="$provider"
+  fi
+
+  if [ "$provider" = "none" ]; then
+    printf '%s\n' "  已跳过 DNS API 自动配置：请准备为 ${DOMAIN:-你的域名} 手动添加 @ 与 * 的 A 记录（安装结尾给出清单）。" > /dev/tty
+    return 0
+  fi
+
+  if [ "$provider" = "aliyun" ]; then
+    attempt=0
+    Ali_Key=""
+    Ali_Secret=""
+    while [ "$attempt" -lt 3 ]; do
+      printf "\n阿里云 AccessKey ID（必填；直接回车跳过自动配置）: " > /dev/tty
+      read -r Ali_Key < /dev/tty || true
+      Ali_Key="$(printf '%s' "$Ali_Key" | tr -d '[:space:]')"
+      if [ -z "$Ali_Key" ]; then
+        break
+      fi
+      printf "\n阿里云 AccessKey Secret（必填，输入时不回显）: " > /dev/tty
+      read -rs Ali_Secret < /dev/tty || true
+      printf '\n' > /dev/tty
+      Ali_Secret="$(printf '%s' "$Ali_Secret" | tr -d '[:space:]')"
+      if [ -z "$Ali_Secret" ]; then
+        attempt=$((attempt + 1))
+        Ali_Key=""
+        printf '%s\n' "  AccessKey Secret 不能为空，请重新输入 AccessKey ID 与 AccessKey Secret（ID 直接回车可跳过自动配置，剩余重试 $((3 - attempt)) 次）。" > /dev/tty
+        continue
+      fi
+      probe_rc=0
+      ali_creds_probe || probe_rc=$?
+      if [ "$probe_rc" = "0" ]; then
+        printf '%s\n' "  阿里云 AccessKey 校验通过（能看到目标域名云解析 Zone）。" > /dev/tty
+        break
+      fi
+      if [ "$probe_rc" = "6" ]; then
+        attempt=$((attempt + 1))
+        Ali_Key=""
+        Ali_Secret=""
+        printf '%s\n' "  阿里云判定 AccessKey ID/Secret 无效或签名不匹配。常见原因：复制不完整、AccessKey 已禁用/删除、RAM 用户无云解析权限，或本机时间不准确。请修正后重新输入（剩余重试 $((3 - attempt)) 次）。" > /dev/tty
+        continue
+      fi
+      printf '%s\n' "  暂时无法预先校验阿里云 AccessKey（网络不通、权限不足或当前账号下找不到该域名）；将保留并在 DNS 同步阶段复查。" > /dev/tty
+      break
+    done
+    if [ -z "$Ali_Key" ] || [ -z "$Ali_Secret" ]; then
+      Ali_Key=""
+      Ali_Secret=""
+      printf '%s\n' "  已跳过阿里云云解析自动配置：请准备为 ${DOMAIN:-你的域名} 手动添加 @ 与 * 的 A 记录（安装结尾给出清单）。" > /dev/tty
+    fi
+    return 0
+  fi
+
+  attempt=0
+  probe_rc=0
+  while [ "$attempt" -lt 3 ]; do
     printf "Cloudflare API Token（可留空，留空则需自行配置 DNS，输入不回显）: " > /dev/tty
     read -rs token < /dev/tty || true
     printf '\n' > /dev/tty
     CF_Token="$(printf '%s' "$token" | tr -d '[:space:]')"
-    if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
-      printf '%s\n' "  已跳过 Cloudflare 自动配置：请准备为 ${DOMAIN:-你的域名} 手动添加 @ 与 * 的 A 记录（安装结尾给出清单）。" > /dev/tty
+    [ -n "$CF_Token" ] || break
+    probe_rc=0
+    cf_creds_probe || probe_rc=$?
+    if [ "$probe_rc" = "0" ]; then
+      printf '%s\n' "  Cloudflare Token 校验通过。" > /dev/tty
+      break
     fi
+    if [ "$probe_rc" = "6" ]; then
+      attempt=$((attempt + 1))
+      CF_Token=""
+      printf '%s\n' "  Cloudflare 判定该 Token 无效或已过期（Invalid API Token）。常见原因：复制不完整/已回滚、Token 过期、权限不含当前域名 Zone，或开启了 Client IP 过滤。请重新生成后再输入（剩余重试 $((3 - attempt)) 次）。" > /dev/tty
+      continue
+    fi
+    printf '%s\n' "  暂时无法预先校验 Token（网络不通或当前账号下找不到该域名 Zone）；将保留并在 DNS 同步阶段复查。" > /dev/tty
+    break
+  done
+  if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
+    printf '%s\n' "  已跳过 Cloudflare 自动配置：请准备为 ${DOMAIN:-你的域名} 手动添加 @ 与 * 的 A 记录（安装结尾给出清单）。" > /dev/tty
   fi
 }
 
@@ -694,6 +954,15 @@ esac
 if [ -n "$CF_Key" ] && [ -z "$CF_Email" ]; then
   die "使用 Cloudflare Global API Key（--cf-key/CF_Key）时必须同时提供 --cf-email/CF_Email。"
 fi
+case "$DNS_PROVIDER" in
+  auto|cloudflare|aliyun) ;;
+  *) die "无效 --dns-provider: $DNS_PROVIDER（可选 auto|cloudflare|aliyun）" ;;
+esac
+if [ -n "$Ali_Key" ] || [ -n "$Ali_Secret" ]; then
+  if [ -z "$Ali_Key" ] || [ -z "$Ali_Secret" ]; then
+    die "使用阿里云云解析时必须同时提供 AccessKey ID 与 Secret（--ali-key-id/--ali-key-secret，或 Ali_Key/Ali_Secret）。"
+  fi
+fi
 case "$SWAP_MB" in
   ''|*[!0-9]*) SWAP_MB=1024 ;;
 esac
@@ -720,11 +989,7 @@ download() {
   local url="$1" dest="$2"
   log "下载: $url"
   if command -v curl >/dev/null 2>&1; then
-    local auth=()
-    if [ -n "$GITHUB_TOKEN" ] && [[ "$url" == *github.com* || "$url" == *githubusercontent.com* ]]; then
-      auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-    fi
-    curl -fL --retry 3 --connect-timeout 15 "${auth[@]}" -o "$dest" "$url"
+    curl -fL --retry 3 --connect-timeout 15 -o "$dest" "$url"
   elif command -v wget >/dev/null 2>&1; then
     wget -q --tries=3 -O "$dest" "$url"
   else
@@ -733,19 +998,27 @@ download() {
 }
 
 verify() {
-  local file="$1" url="$2" sum tmp
+  local file="$1" url="$2" sum tmp base name
   tmp="$(mktemp)"
   if download "${url}.sha256" "$tmp" 2>/dev/null; then
     sum="$(awk '{print $1}' "$tmp" | tr -dc 'a-fA-F0-9')"
-    rm -f "$tmp"
-    if [ -n "$sum" ] && [ "$sum" != "$(sha256sum "$file" | awk '{print $1}')" ]; then
-      die "SHA256 校验失败: $file"
-    fi
-    ok "校验通过: $(basename "$file")"
   else
-    rm -f "$tmp"
-    warn "缺少 ${url}.sha256，跳过校验。"
+    base="${url%/*}"; name="${url##*/}"
+    if download "${base}/SHA256SUMS.txt" "$tmp" 2>/dev/null; then
+      sum="$(awk -v f="$name" '$2==f {print $1; exit}' "$tmp" | tr -dc 'a-fA-F0-9')"
+    else
+      sum=""
+    fi
   fi
+  rm -f "$tmp"
+  if [ -z "$sum" ]; then
+    warn "缺少 ${url}.sha256 / SHA256SUMS.txt，跳过校验。"
+    return 0
+  fi
+  if [ "$sum" != "$(sha256sum "$file" | awk '{print $1}')" ]; then
+    die "SHA256 校验失败: $file"
+  fi
+  ok "校验通过: $(basename "$file")"
 }
 
 port_of_listen() { echo "$LISTEN" | awk -F: '{print $NF}'; }
@@ -788,23 +1061,8 @@ install_binary() {
   mkdir -p "$OPT_DIR" "$DATA_DIR" "$CONSOLE_DIR"
 
   local gw_url ui_url gw_tmp ui_tmp ts
-  if [ -n "$GITHUB_REPO" ]; then
-    if [ "$VERSION" = "latest" ]; then
-      gw_url="https://github.com/${GITHUB_REPO}/releases/latest/download/ddnsto-gateway-linux-amd64"
-      ui_url="https://github.com/${GITHUB_REPO}/releases/latest/download/console-index.html"
-    else
-      gw_url="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/ddnsto-gateway-linux-amd64"
-      ui_url="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/console-index.html"
-    fi
-  else
-    if [ "$VERSION" = "latest" ]; then
-      gw_url="${DOWNLOAD_BASE}/ddnsto-gateway-linux-amd64"
-      ui_url="${DOWNLOAD_BASE}/console-index.html"
-    else
-      gw_url="${DOWNLOAD_BASE}/binaries/${VERSION}/ddnsto-gateway-linux-amd64"
-      ui_url="${DOWNLOAD_BASE}/binaries/${VERSION}/console-index.html"
-    fi
-  fi
+  gw_url="${DOWNLOAD_BASE}/ddnsto-gateway-linux-amd64"
+  ui_url="${DOWNLOAD_BASE}/console-index.html"
 
   gw_tmp="$(mktemp)"; ui_tmp="$(mktemp)"
   download "$gw_url" "$gw_tmp"; verify "$gw_tmp" "$gw_url"
@@ -1037,10 +1295,11 @@ ensure_acme_sh() {
 }
 
 # 申请并安装证书到约定目录。成功返回 0 并设置 TLS_CERT/TLS_KEY；失败返回 1。
-# 有 Cloudflare 凭据：DNS-01，一张证书覆盖 主域/www/泛域；否则 HTTP-01 仅主域(+www)。
+# 有 Cloudflare / 阿里云云解析 API 凭据：DNS-01，一张证书覆盖 主域/泛域；
+# 否则 HTTP-01 仅主域(+www)。
 issue_and_install_cert() {
   is_fqdn_domain || return 1
-  local cdir logf rc=0 use_cf=0 acme
+  local cdir logf rc=0 acme provider=""
   ensure_acme_sh || return 1
   acme="$ACME_BIN"
   [ -x "$acme" ] || return 1
@@ -1049,11 +1308,11 @@ issue_and_install_cert() {
   ACME_EMAIL="${ACME_EMAIL:-admin@${DOMAIN}}"
   logf="/tmp/ddnsto-acme-issue-${DOMAIN}.log"
 
-  if [ -n "$CF_Token" ] || [ -n "$CF_Key" ]; then use_cf=1; fi
+  provider="$(dns_provider_effective)"
 
-  # 目标目录已有证书：默认直接复用；仅当显式提供 CF 凭据且现有证书不含泛域时升级。
+  # 目标目录已有证书：默认直接复用；仅当显式提供 DNS API 凭据且现有证书不含泛域时升级。
   if [ -f "$cdir/fullchain.pem" ] && [ -f "$cdir/key.pem" ]; then
-    if [ "$use_cf" != "1" ] || cert_covers_wildcard "$cdir/fullchain.pem"; then
+    if [ -z "$provider" ] || cert_covers_wildcard "$cdir/fullchain.pem"; then
       TLS_CERT="$cdir/fullchain.pem"; TLS_KEY="$cdir/key.pem"
       return 0
     fi
@@ -1062,7 +1321,7 @@ issue_and_install_cert() {
   "$acme" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
   "$acme" --register-account -m "$ACME_EMAIL" >/dev/null 2>&1 || true
 
-  if [ "$use_cf" = "1" ]; then
+  if [ "$provider" = "cloudflare" ]; then
     # 注意：*.主域 已覆盖 www 等所有一级子域，不能再把 www 作为独立 SAN 一起请求，
     # 否则 Let's Encrypt 返回 400 “redundant with a wildcard domain”。根域不在泛域内，需单独包含。
     log "通过 Cloudflare DNS-01 申请证书（${DOMAIN} 与 *.${DOMAIN}，泛域已含 www）..."
@@ -1075,6 +1334,14 @@ issue_and_install_cert() {
         export CF_Email="$CF_Email"
       fi
       "$acme" --issue --dns dns_cf --ecc \
+        -d "$DOMAIN" -d "*.${DOMAIN}"
+    ) >"$logf" 2>&1 || rc=$?
+  elif [ "$provider" = "aliyun" ]; then
+    log "通过阿里云云解析 DNS-01 申请证书（${DOMAIN} 与 *.${DOMAIN}，泛域已含 www）..."
+    (
+      export Ali_Key="$Ali_Key"
+      export Ali_Secret="$Ali_Secret"
+      "$acme" --issue --dns dns_ali --ecc \
         -d "$DOMAIN" -d "*.${DOMAIN}"
     ) >"$logf" 2>&1 || rc=$?
   else
@@ -1150,12 +1417,126 @@ emit_nginx_acme_location() {
 NGINX_ACME
 }
 
+# 弱网业务子域启动看护脚本。只操作兼容应用已有的 .startup-screen；
+# 对没有该节点的其他映射无副作用，Vue 挂载替换 #stepin-app 后节点会自然消失。
+write_nginx_app_watch_js() {
+  install -d -m 0755 "$NGINX_APP_STATIC_DIR"
+  cat > "$NGINX_APP_STATIC_DIR/ddnsto-app-watch.js" <<'NGINX_APP_WATCH_JS'
+(function () {
+  'use strict';
+  var started = Date.now();
+  var retryShown = false;
+
+  function byId(id) { return document.getElementById(id); }
+  function setText(msg) {
+    var el = byId('startup-status-text');
+    if (el) { el.textContent = msg; }
+  }
+  function showRetry() {
+    if (retryShown) { return; }
+    retryShown = true;
+    var box = document.querySelector('.startup-progress');
+    if (!box) { return; }
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '重新加载';
+    btn.style.cssText = 'display:block;margin:16px auto 0;padding:10px 22px;border:0;border-radius:999px;color:#07111f;background:linear-gradient(90deg,#6cb7ff,#f2b35e);font-weight:700;font-size:14px;';
+    btn.addEventListener('click', function () { window.location.reload(); });
+    box.appendChild(btn);
+  }
+
+  try { document.documentElement.classList.add('login-startup-active'); } catch (e) {}
+
+  var timer = window.setInterval(function () {
+    var app = byId('stepin-app');
+    if (app && (app.hasAttribute('data-v-app') || app.querySelector('form,input,.ant-layout,.stepin-view'))) {
+      window.clearInterval(timer);
+      return;
+    }
+    var sec = Math.floor((Date.now() - started) / 1000);
+    if (sec === 8) { setText('弱网正在加载系统资源，请稍候'); }
+    if (sec === 25) { setText('移动网络较慢，仍在下载必要文件'); }
+    if (sec >= 60) {
+      setText('加载时间过长，可检查信号后重新加载');
+      showRetry();
+    }
+  }, 1000);
+
+  window.addEventListener('error', function (event) {
+    var target = event && event.target;
+    if (target && target.tagName && /^(SCRIPT|LINK|IMG)$/.test(target.tagName)) {
+      setText('资源加载中断，请重新加载');
+      showRetry();
+    }
+  }, true);
+})();
+NGINX_APP_WATCH_JS
+  chmod 644 "$NGINX_APP_STATIC_DIR/ddnsto-app-watch.js"
+}
+
+# 泛域业务映射的弱网优化入口：静态资源边缘缓存、HTML 启动看护和分阶段耗时日志。
+emit_nginx_wildcard_proxy_location() {
+  cat <<'NGINX_WILDCARD_PROXY'
+    access_log /var/log/nginx/ddnsto-app-timed.log ddnsto_timed;
+
+    client_max_body_size 100m;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $ddnsto_xfp;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        $ddnsto_upgrade_conn;
+    proxy_set_header Accept-Encoding   $ddnsto_upstream_accept_encoding;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+
+    location = /ddnsto-app-watch.js {
+        root __APP_STATIC_DIR__;
+        default_type application/javascript;
+        add_header Cache-Control "no-cache, must-revalidate" always;
+    }
+
+    add_header Cache-Control $ddnsto_wild_cache always;
+
+    location ^~ /assets/ {
+        proxy_pass http://ddnsto_gateway;
+        proxy_buffering on;
+        proxy_buffer_size 32k;
+        proxy_buffers 32 256k;
+        proxy_busy_buffers_size 512k;
+        proxy_max_temp_file_size 200m;
+
+        proxy_cache ddnsto_app_assets;
+        proxy_cache_key $scheme$request_method$host$request_uri;
+        proxy_cache_valid 200 1d;
+        proxy_cache_lock on;
+        proxy_cache_use_stale error timeout updating http_502 http_503 http_504;
+        proxy_cache_background_update on;
+
+        add_header Cache-Control "no-cache, must-revalidate" always;
+        add_header X-DDNSTO-Cache $upstream_cache_status always;
+    }
+
+    location / {
+        proxy_pass http://ddnsto_gateway;
+
+        sub_filter_once on;
+        sub_filter '</head>' '<style id="ddnsto-boot-style">html.app-preload-light .startup-screen,html.app-preload-dark .startup-screen{display:grid!important}</style></head>';
+        sub_filter '</body>' '<script src="/ddnsto-app-watch.js"></script></body>';
+    }
+NGINX_WILDCARD_PROXY
+}
+
 render_nginx_conf() {
   local port domain webroot cert key wildcard=0
   port="$(port_of_listen)"
   domain="$DOMAIN"
   webroot="$ACME_WEBROOT"
   ensure_nginx_cert || true
+  write_nginx_app_watch_js
   cert="$TLS_CERT"; key="$TLS_KEY"
   if [ -n "$cert" ] && cert_covers_wildcard "$cert"; then wildcard=1; fi
 
@@ -1175,6 +1556,30 @@ map $http_x_forwarded_proto $ddnsto_xfp {
     default $http_x_forwarded_proto;
     ''      $scheme;
 }
+
+# 业务子域缓存策略：API 禁缓存，带哈希静态资源允许协商缓存，HTML/前端路由每次校验。
+map $uri $ddnsto_wild_cache {
+    default "";
+    "~*^/api/" "no-store";
+    "~*^/assets/" "no-cache, must-revalidate";
+    "~*\.html?$" "no-cache, must-revalidate";
+    "~^[^.]*$" "no-cache, must-revalidate";
+}
+
+# HTML 需要做 sub_filter 注入，回源时要求不压缩；/assets/ 固定 gzip，
+# 避免部分源站低压缩级 br 包反而更大，也提高弱网缓存命中率。
+map $uri $ddnsto_upstream_accept_encoding {
+    default $http_accept_encoding;
+    "~*^/api/" $http_accept_encoding;
+    "~*^/assets/" "gzip";
+    "~*\.html?$" "identity";
+    "~^/[^.]*$" "identity";
+}
+
+proxy_cache_path __APP_CACHE_DIR__ levels=1:2 keys_zone=ddnsto_app_assets:20m max_size=500m inactive=30d use_temp_path=off;
+
+log_format ddnsto_timed '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" '
+                         'rt=$request_time uct=$upstream_connect_time uht=$upstream_header_time urt=$upstream_response_time cache=$upstream_cache_status';
 
 upstream ddnsto_gateway {
     server 127.0.0.1:__PORT__;
@@ -1280,7 +1685,7 @@ server {
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_session_cache   shared:DDNSTOSSL:10m;
 NGINX_WC443
-        emit_nginx_proxy_location
+        emit_nginx_wildcard_proxy_location
         echo "}"
       else
         # 无泛域证书：设备子域继续 HTTP 全量反代，不强制跳转到名称不匹配的 443。
@@ -1292,7 +1697,7 @@ server {
 
 NGINX_WC80_PROXY
         emit_nginx_acme_location
-        emit_nginx_proxy_location
+        emit_nginx_wildcard_proxy_location
         echo "}"
       fi
     fi
@@ -1302,6 +1707,8 @@ NGINX_WC80_PROXY
       -e "s@__WEBROOT__@${webroot}@g" \
       -e "s@__CERT__@${cert}@g" \
       -e "s@__KEY__@${key}@g" \
+      -e "s@__APP_CACHE_DIR__@${NGINX_APP_CACHE_DIR}@g" \
+      -e "s@__APP_STATIC_DIR__@${NGINX_APP_STATIC_DIR}@g" \
     > "$NGINX_CONF"
 }
 
@@ -1333,6 +1740,12 @@ configure_nginx() {
   fi
 
   mkdir -p /etc/nginx/conf.d "${ACME_WEBROOT}/.well-known/acme-challenge"
+  install -d -m 0755 "$NGINX_APP_CACHE_DIR"
+  if id nginx >/dev/null 2>&1; then
+    chown nginx:nginx "$NGINX_APP_CACHE_DIR" 2>/dev/null || true
+  elif id www-data >/dev/null 2>&1; then
+    chown www-data:www-data "$NGINX_APP_CACHE_DIR" 2>/dev/null || true
+  fi
 
   # 严格 umask(077) 下首次创建的 /var/www 可能是 700，nginx worker 无法穿越
   # 目录读取 ACME challenge，Let's Encrypt 回连会得到 403。仅放开目录遍历/读。
@@ -1366,7 +1779,7 @@ configure_nginx() {
   systemctl restart nginx || systemctl reload nginx || true
   sleep 1
 
-  # 自动签发证书（已有证书则复用；显式给 CF 凭据且现证书非泛域时升级为 DNS-01）。
+  # 自动签发证书（已有证书则复用；显式给 Cloudflare/阿里云凭据且现证书非泛域时升级为 DNS-01）。
   if ! ensure_nginx_cert; then
     if tls_auto_enabled; then
       if issue_and_install_cert; then
@@ -1383,7 +1796,7 @@ configure_nginx() {
         warn "HTTPS 自动签发未完成，nginx 暂以 HTTP(80) 反代兜底；DNS/安全组修好后可幂等重跑。"
       fi
     fi
-  elif [ -n "$CF_Token" ] || [ -n "$CF_Key" ]; then
+  elif [ "$(dns_provider_effective)" != "" ]; then
     if issue_and_install_cert; then
       render_nginx_conf || return 1
       if nginx -t; then
@@ -1470,7 +1883,13 @@ INGRESS_MODE="$(env_val DDNSTO_INGRESS)"
 WEBROOT="$(env_val DDNSTO_ACME_WEBROOT)"; WEBROOT="${WEBROOT:-/var/www/acme}"
 ACME_HOME_DIR="$(env_val ACME_HOME)"; ACME_HOME_DIR="${ACME_HOME_DIR:-/root/.acme.sh}"
 ACME="$ACME_HOME_DIR/acme.sh"
+ACME_EMAIL="$(env_val ACME_EMAIL)"
 APP_JSON="/opt/ddnsto/data/app.json"
+# systemd 服务不继承登录 shell 的 HOME；不固定工作目录时 acme.sh 会落到 /.acme.sh 并误用 ZeroSSL。
+export HOME="${HOME:-/root}"
+export LE_WORKING_DIR="$ACME_HOME_DIR"
+export LE_CONFIG_HOME="$ACME_HOME_DIR"
+export CERT_HOME="$ACME_HOME_DIR"
 
 [ "$INGRESS_MODE" = "nginx" ] || exit 0
 [ -n "$DOMAIN" ] || exit 0
@@ -1482,8 +1901,12 @@ CERT_DIR="/etc/nginx/certs/$DOMAIN"
 CERT="$CERT_DIR/fullchain.pem"
 KEY="$CERT_DIR/key.pem"
 
-# 只接管安装器约定目录内由 acme.sh 管理的证书；--tls-cert 外部证书不动。
-[ -f "$CERT" ] && [ -f "$KEY" ] || exit 0
+# 若 nginx 已指向约定目录之外的证书（--tls-cert 外部证书），不接管。
+if grep -q 'ssl_certificate' /etc/nginx/conf.d/ddnsto.conf 2>/dev/null && \
+   ! grep -Fq "$CERT" /etc/nginx/conf.d/ddnsto.conf 2>/dev/null; then
+  exit 0
+fi
+# 证书文件缺失时也继续（首装签发失败后由定时器自动重试），不再直接退出。
 
 # DNS-01 泛域证书已覆盖所有一级子域，无需再按前缀做 HTTP-01。
 SAN_RAW="$(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null || true)"
@@ -1537,13 +1960,29 @@ for d in "${WANT[@]}"; do
 done
 [ "$missing" = "0" ] && exit 0
 
-echo "[ddnsto-cert] 前缀集合变化，重新签发 $DOMAIN 证书：${WANT[*]}"
+# DNS 尚未解析时不去请求 CA，避免定时器反复触发 Let's Encrypt 失败验证导致限流。
+if ! getent ahosts "$DOMAIN" >/dev/null 2>&1; then
+  echo "[ddnsto-cert] $DOMAIN 尚未解析到 A/AAAA，跳过本轮签发；请先配置 DNS。" >&2
+  exit 0
+fi
+FAIL_MARK="/run/ddnsto-cert-reconcile.failed"
+if [ -f "$FAIL_MARK" ] && [ $(( $(date +%s) - $(stat -c %Y "$FAIL_MARK" 2>/dev/null || echo 0) )) -lt 1800 ]; then
+  echo "[ddnsto-cert] 上次签发失败不足 30 分钟，跳过本轮以避开 CA 限流；可删除 $FAIL_MARK 后立即重试。" >&2
+  exit 0
+fi
+
+echo "[ddnsto-cert] 证书缺失或前缀集合变化，签发 $DOMAIN 证书：${WANT[*]}"
 mkdir -p "$CERT_DIR"
+if [ -z "$ACME_EMAIL" ] && [ -r "$ACME_HOME_DIR/account.conf" ]; then
+  ACME_EMAIL="$(sed -nE "s/^ACCOUNT_EMAIL=['\"]?([^'\"]+).*/\1/p" "$ACME_HOME_DIR/account.conf" 2>/dev/null | head -n1)"
+fi
+ACME_EMAIL="${ACME_EMAIL:-admin@$DOMAIN}"
 "$ACME" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+"$ACME" --register-account -m "$ACME_EMAIL" >/dev/null 2>&1 || true
 
 issue_cert() { # $1=是否包含 www
   local with_www="$1"
-  local args=(--issue --ecc --webroot "$WEBROOT" -d "$DOMAIN")
+  local args=(--issue --server letsencrypt --ecc --webroot "$WEBROOT" -d "$DOMAIN")
   [ "$with_www" = "1" ] && args+=(-d "www.$DOMAIN")
   local p
   for p in ${SUBS[@]+"${SUBS[@]}"}; do
@@ -1555,13 +1994,21 @@ issue_cert() { # $1=是否包含 www
 # www 可能未单独解析/校验失败；去掉 www 重试，优先保证业务前缀与根域。
 if ! issue_cert 1; then
   echo "[ddnsto-cert] 含 www 的签发未成功，去掉 www 重试..." >&2
-  issue_cert 0 || { echo "[ddnsto-cert] 签发失败，等待下次定时器重试。" >&2; exit 1; }
+  if ! issue_cert 0; then
+    echo "[ddnsto-cert] 签发失败，30 分钟后或删除 $FAIL_MARK 后再重试。" >&2
+    touch "$FAIL_MARK" 2>/dev/null || true
+    exit 1
+  fi
 fi
 
 "$ACME" --install-cert --ecc -d "$DOMAIN" \
   --key-file "$KEY" \
   --fullchain-file "$CERT" \
-  --reloadcmd "nginx -t >/dev/null 2>&1 && systemctl reload nginx" || exit 1
+  --reloadcmd "nginx -t >/dev/null 2>&1 && systemctl reload nginx" || {
+    touch "$FAIL_MARK" 2>/dev/null || true
+    exit 1
+  }
+rm -f "$FAIL_MARK" 2>/dev/null || true
 chmod 600 "$KEY" 2>/dev/null || true
 echo "[ddnsto-cert] 证书已更新并 reload nginx：${WANT[*]}"
 exit 0
@@ -1609,18 +2056,10 @@ run_cert_reconcile_once() {
 }
 
 # ---------------------------------------------------------------------------
-# DNS 解析自检 / Cloudflare A·泛解析自动同步（ddnsto-dns）
+# DNS 解析自检 / Cloudflare 与阿里云云解析 A·泛解析自动同步（ddnsto-dns）
 # ---------------------------------------------------------------------------
 dns_asset_url() {
-  if [ -n "$GITHUB_REPO" ]; then
-    if [ "$VERSION" = "latest" ]; then
-      echo "https://github.com/${GITHUB_REPO}/releases/latest/download/ddnsto-dns"
-    else
-      echo "https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/ddnsto-dns"
-    fi
-  else
-    echo "${DOWNLOAD_BASE}/ddnsto-dns"
-  fi
+  echo "${DOWNLOAD_BASE}/ddnsto-dns"
 }
 
 ensure_dns_tool() {
@@ -1643,36 +2082,106 @@ ensure_dns_tool() {
 
 dns_python() { command -v python3 >/dev/null 2>&1 && echo python3 || echo ""; }
 
+load_saved_dns_credentials() {
+  local conf="${ACME_HOME}/account.conf" k="" s=""
+  # Cloudflare
+  if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
+    if [ -r /root/.config/ddnsto/cf_token ]; then
+      CF_Token="$(tr -d '[:space:]' < /root/.config/ddnsto/cf_token 2>/dev/null || true)"
+    fi
+    if [ -z "$CF_Token" ] && [ -r "$conf" ]; then
+      CF_Token="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?SAVED_CF_Token=['\"]?([^'\"[:space:]]+).*/\2/p" "$conf" 2>/dev/null | head -n1)"
+    fi
+    if [ -z "$CF_Token" ] && [ -r "$conf" ]; then
+      CF_Key="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?SAVED_CF_Key=['\"]?([^'\"[:space:]]+).*/\2/p" "$conf" 2>/dev/null | head -n1)"
+      CF_Email="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?(SAVED_)?CF_Email=['\"]?([^'\"[:space:]]+).*/\3/p" "$conf" 2>/dev/null | head -n1)"
+    fi
+  fi
+  # 阿里云云解析
+  if [ -z "$Ali_Key" ] && [ -z "$Ali_Secret" ]; then
+    if [ -r /root/.config/ddnsto/ali_key_id ] && [ -r /root/.config/ddnsto/ali_key_secret ]; then
+      k="$(tr -d '[:space:]' < /root/.config/ddnsto/ali_key_id 2>/dev/null || true)"
+      s="$(tr -d '[:space:]' < /root/.config/ddnsto/ali_key_secret 2>/dev/null || true)"
+      if [ -n "$k" ] && [ -n "$s" ]; then
+        Ali_Key="$k"
+        Ali_Secret="$s"
+      fi
+    fi
+    if [ -z "$Ali_Key" ] && [ -r "$conf" ]; then
+      k="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?SAVED_Ali_Key=['\"]?([^'\"[:space:]]+).*/\2/p" "$conf" 2>/dev/null | head -n1)"
+      s="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?SAVED_Ali_Secret=['\"]?([^'\"[:space:]]+).*/\2/p" "$conf" 2>/dev/null | head -n1)"
+      if [ -n "$k" ] && [ -n "$s" ]; then
+        Ali_Key="$k"
+        Ali_Secret="$s"
+      fi
+    fi
+  fi
+  return 0
+}
+
 maybe_auto_dns() {
   [ "${DDNSTO_SKIP_DNS:-0}" = "1" ] && return 0
   is_fqdn_domain || return 0
   # LB/CDN 模式的解析目标是接入层而非本机公网 IP，不自动写源站 A 记录。
   [ "$INGRESS" = "lb" ] && return 0
-  local py
+  local py provider=""
   py="$(dns_python)"
   if [ -z "$py" ]; then
     warn "未找到 python3，跳过自动 DNS；可参考 install/README.md 手动配置解析。"
     return 0
   fi
 
-  local has_saved=0
-  [ -f /root/.config/ddnsto/cf_token ] && has_saved=1
-  grep -q 'SAVED_CF_Token' "${ACME_HOME}/account.conf" 2>/dev/null && has_saved=1
-  if [ -z "$CF_Token" ] && [ -z "$CF_Key" ] && [ "$has_saved" != "1" ]; then
+  provider="$(dns_provider_effective)"
+  if [ -z "$provider" ]; then
+    return 0
+  fi
+  if [ "$provider" = "cloudflare" ]; then
+    if [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
+      return 0
+    fi
+    if [ -n "$CF_Key" ] && [ -z "$CF_Email" ]; then
+      warn "Cloudflare Global Key 缺少邮箱，跳过自动 DNS 同步。"
+      return 0
+    fi
+  elif [ "$provider" = "aliyun" ]; then
+    if [ -z "$Ali_Key" ] || [ -z "$Ali_Secret" ]; then
+      return 0
+    fi
+  else
     return 0
   fi
   if ! ensure_dns_tool; then
-    warn "DNS 工具下载失败，本次无法自动写入 Cloudflare 解析（不影响安装）；请按结尾清单手动添加 A 记录，或网络恢复后重跑安装器。"
+    warn "DNS 工具下载失败，本次无法自动写入 DNS 解析（不影响安装）；请按结尾清单手动添加 A 记录，或网络恢复后重跑安装器。"
     return 0
   fi
 
-  local iparg=()
+  local iparg=() rc=0
   [ -n "$PUBLIC_IP" ] && iparg=(--ip "$PUBLIC_IP")
-  log "自动配置 ${DOMAIN} 的 A/泛解析（Cloudflare DNS only）..."
-  CF_Token="${CF_Token:-}" CF_Account_ID="${CF_Account_ID:-}" \
-  CF_Key="${CF_Key:-}" CF_Email="${CF_Email:-}" \
-    "$py" "$DNS_BIN" sync --domain "$DOMAIN" ${iparg[@]+"${iparg[@]}"} \
-    || warn "Cloudflare DNS 自动同步未完成；可按结尾清单手动添加，或稍后运行 $DNS_BIN sync。"
+  if [ "$provider" = "cloudflare" ]; then
+    log "自动配置 ${DOMAIN} 的 A/泛解析（Cloudflare DNS only）..."
+    CF_Token="${CF_Token:-}" CF_Account_ID="${CF_Account_ID:-}" \
+    CF_Key="${CF_Key:-}" CF_Email="${CF_Email:-}" \
+      "$py" "$DNS_BIN" sync --provider cloudflare --domain "$DOMAIN" ${iparg[@]+"${iparg[@]}"} || rc=$?
+    if [ "$rc" = "6" ]; then
+      CF_CREDS_INVALID=1
+      warn "Cloudflare Token 无效或已过期（Invalid API Token）。已清除本机保存的失效凭据；本次跳过泛域 DNS 与 DNS-01 证书自动配置。请重新创建 Token（Zone:Read + DNS:Edit；如开启 Client IP 过滤请放行本机）后重跑安装器。"
+      return 0
+    fi
+  else
+    log "自动配置 ${DOMAIN} 的 A/泛解析（阿里云云解析）..."
+    Ali_Key="${Ali_Key:-}" Ali_Secret="${Ali_Secret:-}" \
+      "$py" "$DNS_BIN" sync --provider aliyun --domain "$DOMAIN" ${iparg[@]+"${iparg[@]}"} || rc=$?
+    if [ "$rc" = "6" ]; then
+      ALI_CREDS_INVALID=1
+      warn "阿里云 AccessKey 凭据无效或签名不匹配。已清除本机保存的失效凭据；本次跳过泛域 DNS 与 DNS-01 证书自动配置。请检查 AccessKey ID/Secret、RAM 云解析权限及系统时间后重跑安装器。"
+      return 0
+    fi
+  fi
+  if [ "$rc" = "0" ]; then
+    return 0
+  fi
+  warn "${provider} DNS 自动同步未完成（退出码 ${rc}）；可按结尾清单手动添加，或稍后运行 $DNS_BIN sync。"
+  return 0
 }
 
 print_dns_hint() {
@@ -1710,9 +2219,13 @@ print_dns_hint() {
   fi
   echo "  有 Cloudflare Token 时可一键自动配置（需 Zone 的 DNS Edit 权限）："
   if [ "$tool_ok" = "1" ]; then
-    echo "    sudo $py $DNS_BIN sync -d ${DOMAIN} --token '<CF_API_Token>'"
+    echo "    sudo $py $DNS_BIN sync --provider cloudflare -d ${DOMAIN} --token '<CF_API_Token>'"
   fi
-  echo "  或重跑安装器并传入 --cf-token，安装时自动写入解析与泛域证书。"
+  echo "  有阿里云 AccessKey 时可一键自动配置（RAM 用户需云解析 DNS 权限）："
+  if [ "$tool_ok" = "1" ]; then
+    echo "    sudo $py $DNS_BIN sync --provider aliyun -d ${DOMAIN} --ali-key-id '<AccessKey ID>' --ali-key-secret '<AccessKey Secret>'"
+  fi
+  echo "  或重跑安装器并传入 --cf-token，或 --ali-key-id / --ali-key-secret，安装时自动写入解析与泛域证书。"
   echo "  换域名后：用 --domain <新域名> 重跑安装器，或执行 $DNS_BIN sync -d <新域名>。"
 }
 
@@ -2034,9 +2547,28 @@ if [ -f "$ENV_FILE" ]; then
     || echo "DDNSTO_INGRESS=${INGRESS}" >> "$ENV_FILE"
 fi
 
-# 提供 Cloudflare 凭据（或本机已保存 Token）时，先创建/对齐 A 与泛解析，
+# 提供 Cloudflare / 阿里云DNS API 凭据（或本机已保存凭据）时，先创建/对齐 A 与泛解析，
 # 让后续 nginx HTTP-01 签发与外网访问更容易成功；失败不阻断安装。
+load_saved_dns_credentials || true
+_dns_provider="$(dns_provider_effective)"
+if [ "$_dns_provider" = "cloudflare" ] && [ -z "$CF_Token" ] && [ -z "$CF_Key" ]; then
+  warn "已选择 Cloudflare DNS API，但未找到可用 Token；跳过自动 DNS 与 DNS-01 泛域证书。"
+  DNS_PROVIDER="auto"
+elif [ "$_dns_provider" = "aliyun" ] && { [ -z "$Ali_Key" ] || [ -z "$Ali_Secret" ]; }; then
+  warn "已选择阿里云云解析 DNS API，但未找到可用 AccessKey ID/Secret；跳过自动 DNS 与 DNS-01 泛域证书。"
+  DNS_PROVIDER="auto"
+fi
 maybe_auto_dns || true
+if [ "${CF_CREDS_INVALID:-0}" = "1" ]; then
+  CF_Token=""
+  CF_Key=""
+  CF_Email=""
+  CF_Account_ID=""
+fi
+if [ "${ALI_CREDS_INVALID:-0}" = "1" ]; then
+  Ali_Key=""
+  Ali_Secret=""
+fi
 
 # 接入层收敛（nginx 为本机幂等配置；lb/acme/none 输出对应指引）。
 INGRESS_RC=0
@@ -2112,8 +2644,8 @@ if [ "$INGRESS" = "nginx" ]; then
     if cert_covers_wildcard "$TLS_CERT"; then
       echo "泛域证书已覆盖 *.${DOMAIN}，设备子域可直接使用 https/wss。"
     else
-      echo "当前证书覆盖 ${DOMAIN} 与 www.${DOMAIN}；设备泛域 *.${DOMAIN} 需 Cloudflare DNS-01："
-      echo "  重跑时通过环境变量 CF_Token 传入令牌即可签发泛域证书（见 install/README.md）。"
+      echo "当前证书覆盖 ${DOMAIN} 与 www.${DOMAIN}；设备泛域 *.${DOMAIN} 需 DNS-01 泛域证书："
+      echo "  重跑时通过 --cf-token（Cloudflare）或 --ali-key-id/--ali-key-secret（阿里云）提供凭据即可签发泛域证书（见 install/README.md）。"
     fi
   elif [ "$INGRESS_RC" = "0" ]; then
     echo "控制台地址: ${EXTERNAL_URL} （nginx 监听 80 反代到 ${LISTEN}；当前未启用 HTTPS）"
@@ -2123,7 +2655,7 @@ if [ "$INGRESS" = "nginx" ]; then
     echo "  常见原因：主域/www 未解析到本机、云安全组未放行 80、80 被占用，或触发 ACME 频率限制。"
     echo "  修复 DNS/安全组后幂等重跑（程序与数据保留）："
     echo "    ${RERUN_NGINX}"
-    echo "  泛域 *.${DOMAIN} 需 DNS-01：重跑时提供 CF_Token；或用 --tls-cert/--tls-key 指定已有证书。"
+    echo "  泛域 *.${DOMAIN} 需 DNS-01：重跑时提供 Cloudflare --cf-token 或阿里云 --ali-key-id/--ali-key-secret；或用 --tls-cert/--tls-key 指定已有证书。"
   else
     warn "nginx 接入层未成功（退出码 ${INGRESS_RC}），网关仍在 ${LISTEN} 运行；按上方报错修复后幂等重跑："
     echo "    ${RERUN_NGINX}"
